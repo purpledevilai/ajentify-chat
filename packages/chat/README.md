@@ -139,7 +139,18 @@ const clientSideTools = defineClientSideTools<Tools>({
 
 ## Page-level tools
 
-The agent can call two special tools — `get_page_data` and `do_page_action` — to read the current page and act on it. Mount these from any page:
+The agent can call four special tools to read the current page and act on it. The SDK answers them itself from two hooks — they never reach your `clientSideTools` handler:
+
+| Tool | Arguments | Returns | Answered by |
+| --- | --- | --- | --- |
+| `get_page_state` | none | `{ "state": … }` — the `data` you return | `useGetPageData` |
+| `get_page_actions` | none | `{ "actions": … }` — the `actions` you return | `useGetPageData` |
+| `get_page_data` | none | `{ "data": …, "actions": … }` — both in one result | `useGetPageData` |
+| `do_page_action` | `action_key`, `arguments` | whatever your handler returns | `useDoPageAction` |
+
+**Attach `get_page_state` + `get_page_actions` (plus `do_page_action`) to new agents.** Agents re-read the page often, and every `get_page_data` call re-sends the whole action menu along with the state — with the split tools each read only carries the half the agent asked for, which helps keep long conversations inside the model's context window. `get_page_data` still works and returns both in one call, so existing agents need no change.
+
+`useGetPageData` is unchanged and serves all three read tools — pages need no code change. Mount the hooks from any page:
 
 ```tsx
 useGetPageData(() => ({
@@ -164,6 +175,8 @@ useDoPageAction(async (key, args) => {
   throw new Error(`unknown action: ${key}`);
 }, [orderId]);
 ```
+
+If the agent calls a read tool on a page with no `useGetPageData` mounted, it gets an empty result with a `_note` (e.g. `{ "state": {}, "_note": "No useGetPageData hook is mounted on the current page." }`) rather than an error.
 
 ## UI
 

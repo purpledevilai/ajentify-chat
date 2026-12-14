@@ -238,9 +238,12 @@ export interface ClientSideToolResponse {
 }
 
 /**
- * The structure of a "page" exposed to the agent via the special
- * `get_page_data` client-side tool. `data` is the JSON view of what is on
- * screen; `actions` lists the actions the agent may invoke via `do_page_action`.
+ * The structure of a "page" exposed to the agent via the special page-read
+ * client-side tools. `data` is the JSON view of what is on screen; `actions`
+ * lists the actions the agent may invoke via `do_page_action`.
+ *
+ * `get_page_state` returns `{ state: data }`, `get_page_actions` returns
+ * `{ actions }`, and `get_page_data` returns `{ data, actions }` in one result.
  */
 export interface PageData {
   data: Record<string, unknown>;

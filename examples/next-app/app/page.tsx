@@ -9,7 +9,8 @@ export default function HomePage() {
         <p className="mt-2 leading-relaxed">
           Click <strong>Open chat</strong> in the top-right to slide in the AI panel.
           Try the <strong>Orders</strong> page to see the agent read and act on page
-          data via the <code>get_page_data</code> and <code>do_page_action</code> tools.
+          data via the <code>get_page_state</code>, <code>get_page_actions</code> and{' '}
+          <code>do_page_action</code> tools.
         </p>
       </div>
     </div>

@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.9.0 — `get_page_state` / `get_page_actions`
+
+Additive. Two narrower page-read tools so an agent can re-read what is on
+screen without re-sending the action menu every time (and vice versa) — a long
+conversation that kept calling `get_page_data` could overflow the model's
+context window.
+
+- **`get_page_state`** (no arguments) → `{ "state": … }` — `PageData.data` only.
+- **`get_page_actions`** (no arguments) → `{ "actions": … }` —
+  `PageData.actions` only.
+- Both are answered from the getter `useGetPageData` already registers —
+  **the hook, `PageData` and your pages are unchanged**. With no getter mounted
+  they return `{}` plus the same `_note` as `get_page_data` (not an error).
+- Like `get_page_data`, both names are reserved: they never reach the
+  `clientSideTools` handler, and `onToolCall` fires for them.
+- `get_page_data` is unchanged and still returns `{ data, actions }` in one
+  result. Recommended for new agents: attach `get_page_state` +
+  `get_page_actions` instead.
+
+> An agent only calls the new tools once they are attached to it; upgrading the
+> package alone changes nothing for existing agents.
+
 ## 0.8.0 — `applyEdits`
 
 Additive. Ships the platform-wide anchored **`edits`** contract so a client-side

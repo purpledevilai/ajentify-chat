@@ -33,10 +33,13 @@ export type ToolHandlers<T extends ToolSpecs> = {
 
 export interface DefineClientSideToolsOptions {
   /**
-   * Dev-mode warning emitter when a `do_page_action` / `get_page_data` call
-   * arrives but no `useDoPageAction` / `useGetPageData` hook is mounted.
-   * The default `defineClientSideTools` already throws a descriptive
-   * `AjentifyError`; supplying this lets you log too.
+   * Called with the tool name when a call arrives for a tool that has no
+   * handler in the map. `defineClientSideTools` already throws a descriptive
+   * `AjentifyError` (and warns in dev); supplying this lets you log too.
+   *
+   * The built-in page tools (`get_page_data`, `get_page_state`,
+   * `get_page_actions`, `do_page_action`) are answered by the SDK from the
+   * `useGetPageData` / `useDoPageAction` hooks and never reach this handler.
    */
   onUnknownTool?: (toolName: string) => void;
 }

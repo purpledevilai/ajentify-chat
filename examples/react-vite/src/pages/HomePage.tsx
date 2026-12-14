@@ -9,7 +9,7 @@ export function HomePage() {
         <p>
           Click <strong>Open chat</strong> in the top-right to slide in the AI panel.
           The chat can read and act on the current page via the special
-          <code>get_page_data</code> and <code>do_page_action</code> tools — try it on the{' '}
+          <code>get_page_state</code>, <code>get_page_actions</code> and <code>do_page_action</code> tools — try it on the{' '}
           <strong>Orders</strong> page.
         </p>
       </div>
