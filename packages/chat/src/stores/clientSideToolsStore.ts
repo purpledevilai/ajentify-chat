@@ -72,6 +72,50 @@ function asString(value: unknown): string {
   }
 }
 
+/**
+ * Built-in tools the SDK answers itself from the getter registered with
+ * `useGetPageData`. Reserved: they never reach the `clientSideTools` handler.
+ *
+ * - `get_page_state`   → `{ state }`   (`PageData.data` only)
+ * - `get_page_actions` → `{ actions }` (`PageData.actions` only)
+ * - `get_page_data`    → `{ data, actions }` (both in one result)
+ */
+export const PAGE_READ_TOOL_NAMES = [
+  'get_page_data',
+  'get_page_state',
+  'get_page_actions',
+] as const;
+
+export type PageReadToolName = (typeof PAGE_READ_TOOL_NAMES)[number];
+
+function isPageReadTool(toolName: string): toolName is PageReadToolName {
+  return (PAGE_READ_TOOL_NAMES as readonly string[]).includes(toolName);
+}
+
+/**
+ * Build the response for a page-read tool. With no getter mounted the page
+ * reads as empty and carries a `_note` — not an error, so the agent can carry on.
+ */
+async function readPage(
+  toolName: PageReadToolName,
+  getter: PageDataGetter | null
+): Promise<string> {
+  const pd: Partial<PageData> = getter ? await getter() : {};
+  const data = pd.data ?? {};
+  const actions = pd.actions ?? {};
+  const body =
+    toolName === 'get_page_state'
+      ? { state: data }
+      : toolName === 'get_page_actions'
+        ? { actions }
+        : { data, actions };
+  return asString(
+    getter
+      ? body
+      : { ...body, _note: 'No useGetPageData hook is mounted on the current page.' }
+  );
+}
+
 function now(): number {
   if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
     return performance.now();
@@ -105,20 +149,8 @@ export function createClientSideToolsStore(
       let caught: unknown;
 
       try {
-        if (tool_name === 'get_page_data') {
-          if (!pageDataGetter) {
-            response = asString({
-              data: {},
-              actions: {},
-              _note: 'No useGetPageData hook is mounted on the current page.',
-            });
-          } else {
-            const pd = await pageDataGetter();
-            response = asString({
-              data: pd.data ?? {},
-              actions: pd.actions ?? {},
-            });
-          }
+        if (isPageReadTool(tool_name)) {
+          response = await readPage(tool_name, pageDataGetter);
           ok = true;
         } else if (tool_name === 'do_page_action') {
           if (!pageActionHandler) {

@@ -10,7 +10,9 @@ import { useAjentifyStores } from './useAjentify';
 
 /**
  * Register a function that returns the page's current data and the actions
- * the agent may invoke. The agent calls `get_page_data` to retrieve this.
+ * the agent may invoke. This one getter answers all three page-read tools:
+ * `get_page_state` (`data` only), `get_page_actions` (`actions` only) and
+ * `get_page_data` (both in one result).
  *
  * The function is re-registered on each render so closures stay fresh. On
  * unmount the getter is cleared so the agent sees an "empty page".

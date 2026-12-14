@@ -52,8 +52,9 @@ export interface AjentifyConfig {
   /** Override the token streaming WebSocket URL. */
   websocketUrl?: string;
   /**
-   * Catch-all handler for client-side tools the agent calls that aren't
-   * `get_page_data` / `do_page_action`. Receives the tool name, the agent's
+   * Catch-all handler for client-side tools the agent calls that aren't one
+   * of the built-in page tools (`get_page_data`, `get_page_state`,
+   * `get_page_actions`, `do_page_action`). Receives the tool name, the agent's
    * arguments, and the call's id; return a string (or anything stringifiable)
    * for the agent.
    *
@@ -90,8 +91,9 @@ export interface AjentifyConfig {
   onError?: (err: AjentifyError) => void;
   /**
    * Analytics-style callback fired for every client-side tool dispatch
-   * (`get_page_data`, `do_page_action`, custom tools). Receives the tool name,
-   * the args the agent passed, duration, success flag, and any error.
+   * (the built-in page tools `get_page_data`, `get_page_state`,
+   * `get_page_actions`, `do_page_action`, and custom tools). Receives the tool
+   * name, the args the agent passed, duration, success flag, and any error.
    */
   onToolCall?: OnToolCallCallback;
   /**
@@ -280,7 +282,7 @@ export function AjentifyProvider({ config, children }: AjentifyProviderProps): J
       agentSpeaksFirst: config.agentSpeaksFirst,
       panelDefaultOpen: config.panelDefaultOpen,
       // Plumb the latest closure through; the store wires it into every
-      // dispatch (including get_page_data / do_page_action).
+      // dispatch (including the built-in page tools).
       onToolCall: (info) => configRef.current.onToolCall?.(info),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
