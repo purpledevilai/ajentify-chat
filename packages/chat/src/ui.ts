@@ -27,6 +27,10 @@ export {
   type SubagentCardProps,
   type SubagentCardClassNames,
 } from './components/SubagentCard';
+export {
+  ContextUsageIndicator,
+  type ContextUsageIndicatorProps,
+} from './components/ContextUsageIndicator';
 export { TypingText, type TypingTextProps } from './components/TypingText';
 export {
   ChatToggleButton,

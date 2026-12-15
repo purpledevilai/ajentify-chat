@@ -287,6 +287,27 @@ export interface StopInvocationResult {
   cancelled: boolean;
 }
 
+// ---------- Context usage (0.10) ----------
+
+/**
+ * How much of the model's context window the current conversation uses and
+ * what it has cost so far. Lives on `currentContext.usage` /
+ * `useChat().usage`; fed by the server's `on_context_usage` frame (once per
+ * turn in which the model ran) and seeded from the REST context
+ * (`context_percentage` / `total_cost`) when a context is created or loaded.
+ *
+ * Cost is operator-facing information: the bundled UI never shows any of
+ * this unless the host opts in (`<ChatView usage />`).
+ */
+export interface ContextUsage {
+  /** How full the model's context window is after the last model call, 0–100. null = unknown. */
+  contextPercentage: number | null;
+  /** Cumulative cost in USD of the conversation, sub-agents included. null = nothing recorded. */
+  totalCost: number | null;
+  /** Cost in USD of the most recent turn. null until a turn has completed in this session. */
+  lastInvocationCost: number | null;
+}
+
 // ---------- REST shapes ----------
 
 export interface FilteredContextMessage {
@@ -309,7 +330,19 @@ export interface FilteredContext {
   messages: FilteredContextMessage[];
   user_defined?: Record<string, unknown>;
   model_id?: string;
-  context_percentage?: number;
+  /**
+   * How full the model's context window was after the context's last model
+   * call, 0–100. `null` / absent = unknown (e.g. no model call yet). Seeds
+   * `currentContext.usage.contextPercentage` when the context is loaded.
+   */
+  context_percentage?: number | null;
+  /**
+   * Cumulative cost in USD of every LLM call made for this context,
+   * sub-agent contexts it spawned included. `null` / absent = nothing
+   * recorded. Seeds `currentContext.usage.totalCost` when the context is
+   * loaded.
+   */
+  total_cost?: number | null;
   created_at?: number;
   updated_at?: number;
   expires_at?: number | null;
@@ -332,7 +365,18 @@ export interface CreateContextResponse {
   messages?: FilteredContextMessage[];
   user_defined?: Record<string, unknown>;
   model_id?: string;
-  context_percentage?: number;
+  /**
+   * How full the model's context window is, 0–100. `null` / absent = unknown
+   * (the usual case for a context that has not run a model call yet). Seeds
+   * `currentContext.usage.contextPercentage`.
+   */
+  context_percentage?: number | null;
+  /**
+   * Cumulative cost in USD of every LLM call made for this context,
+   * sub-agent contexts it spawned included. `null` / absent = nothing
+   * recorded. Seeds `currentContext.usage.totalCost`.
+   */
+  total_cost?: number | null;
   created_at?: number;
   updated_at?: number;
   expires_at?: number | null;

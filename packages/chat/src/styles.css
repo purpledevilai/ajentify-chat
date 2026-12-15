@@ -42,6 +42,10 @@
   --aj-destructive: #ef4444;
   --aj-destructive-foreground: #fafafa;
 
+  /* Context-usage meter at >= 80% (the >= 95% danger style uses
+   * --aj-destructive). */
+  --aj-warning: #d97706;
+
   --aj-border: #e4e4e7;
   --aj-input: #e4e4e7;
   --aj-ring: #18181b;
@@ -121,6 +125,8 @@
 
   --aj-destructive: #b91c1c;
   --aj-destructive-foreground: #fafafa;
+
+  --aj-warning: #f59e0b;
 
   --aj-border: rgb(255 255 255 / 0.12);
   --aj-input: rgb(255 255 255 / 0.15);
@@ -1107,6 +1113,57 @@
   height: 0.75rem;
   fill: currentColor;
 }
+
+/* ============================================================
+ * ContextUsageIndicator (0.10) — opt-in caption: context-window meter +
+ * conversation cost. `--aj-usage-accent` is set per level on the percentage
+ * part and inherited by the bar fill and the label.
+ * ============================================================ */
+.aj-usage {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0.125rem 0.625rem;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  color: var(--aj-muted-foreground);
+  font-variant-numeric: tabular-nums;
+}
+/* The row as `<ChatView usage />` places it: under the composer. */
+.aj-input-dock-usage {
+  margin-top: 0.375rem;
+  padding: 0 0.25rem;
+}
+.aj-usage-percentage {
+  --aj-usage-accent: var(--aj-muted-foreground);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+.aj-usage-percentage--warning { --aj-usage-accent: var(--aj-warning); }
+.aj-usage-percentage--danger { --aj-usage-accent: var(--aj-destructive); }
+.aj-usage-meter {
+  display: block;
+  flex-shrink: 0;
+  width: 2.5rem;
+  height: 0.25rem;
+  border-radius: 9999px;
+  overflow: hidden;
+  background-color: color-mix(in oklab, var(--aj-muted-foreground) 25%, transparent);
+}
+.aj-usage-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: 9999px;
+  background-color: var(--aj-usage-accent);
+  transition: width 200ms ease-out, background-color 200ms;
+}
+.aj-usage-label {
+  color: var(--aj-usage-accent);
+  white-space: nowrap;
+}
+.aj-usage-cost { white-space: nowrap; }
 
 /* ============================================================
  * ChatHistory

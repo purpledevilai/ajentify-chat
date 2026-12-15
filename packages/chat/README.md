@@ -2,6 +2,8 @@
 
 A React npm package that gives developers a fully headless logic layer (Zustand stores + hooks) and an optional UI (plain-CSS components built on Radix) for connecting to the [Ajentify](https://api.ajentify.com) token streaming server.
 
+> **v0.10 adds context usage**: `useChat().usage` (context-window fill + conversation cost, fed by the server's `on_context_usage` frame) and an opt-in `<ChatView usage />` indicator that is off by default. Additive — older servers never send the frame. See [Context usage](#context-usage) and [CHANGELOG.md](./CHANGELOG.md).
+
 > **v0.7 adds queued messages, sub-agent cards and a stop button** on top of the connect server's context-runner protocol (`on_queued`, `on_cancelled`, `on_subagent_event`, `on_subagent_complete`). Additive — older servers never send the frames. See [Queued messages, sub-agents, cancel](#queued-messages-sub-agents-cancel) and [CHANGELOG.md](./CHANGELOG.md).
 
 > **v0.6 requires an Ajentify connect server at or after the mainline-beta release.** The streaming protocol that was opt-in (`beta: true`) in 0.4/0.5 is now the only protocol: `add_message` is fire-and-forget, assistant text arrives in segments (`on_message_start` … `on_stop_token`) and the turn ends with `on_turn_complete`. The `beta` config option is deprecated and ignored. See [CHANGELOG.md](./CHANGELOG.md).
@@ -81,8 +83,10 @@ import {
 `useChat()` is the convenience hook:
 
 ```ts
-const { messages, send, status, agent, pendingResponse } = useChat();
+const { messages, send, status, agent, pendingResponse, usage } = useChat();
 ```
+
+`usage` is `{ contextPercentage, totalCost, lastInvocationCost } | null` — see [Context usage](#context-usage).
 
 `useChatPanel()` reads/writes the built-in panel state — pair it with `<ChatToggleButton />` or roll your own button. Pass `open` / `onOpenChange` to `<ChatPanel />` to take over manually.
 
@@ -260,6 +264,65 @@ const { cancel, canCancel, isCancelling } = useChat();
 ### Sending while the agent is busy
 
 `sendMessage()` mid-turn keeps the in-flight partial; the server queues the message and answers `on_queued`. `<ChatInput disableWhileStreaming={false} />` lets users queue follow-ups.
+
+## Context usage
+
+Since 0.10 the connect server reports, at the end of every turn in which the model ran, how full the model's context window is and what the conversation has cost. The SDK keeps the latest figures on the current-context store and can show them — **only if you ask**: cost is operator-facing, and this package usually runs in front of your end users.
+
+### Frame
+
+| Frame | Store effect | Default UI |
+|---|---|---|
+| `on_context_usage { context_percentage, total_cost, invocation_cost }` | Replaces `usage` with `{ contextPercentage, totalCost, lastInvocationCost }`. A `null` `total_cost` keeps the total already known | None (opt-in: `<ChatView usage />`) |
+
+It arrives once per turn, just before the turn's terminal frame (`on_turn_complete` / `on_client_side_tool_calls` / `on_cancelled` / `on_error`). `context_percentage` is 0–100 (`null` = unknown), `total_cost` is the cumulative USD cost of the context including the sub-agent contexts it spawned (`null` = nothing recorded), `invocation_cost` is the USD cost of that turn. Older servers never send the frame.
+
+### Headless
+
+```tsx
+import { useChat, formatContextPercentage, formatUsageCost } from '@ajentify/chat';
+
+const { usage } = useChat(); // ContextUsage | null
+// usage.contextPercentage  number | null   0–100, how full the context window is
+// usage.totalCost          number | null   USD, whole conversation, sub-agents included
+// usage.lastInvocationCost number | null   USD, most recent turn (null until one completes in this session)
+
+formatContextPercentage(usage?.contextPercentage); // '42%', '<1%', or null when unknown
+formatUsageCost(usage?.totalCost);                 // '$0.13', '$0.004', or null when unknown
+```
+
+`usage` is `null` until something is known. It is seeded from the REST context your proxy returns (`context_percentage` / `total_cost` on the `create_context` and `get_context` results) when a context is created or switched to, replaced by every `on_context_usage` frame, and reset to `null` on a new chat, on switching context and on `clear()`. It is not cleared by `on_turn_complete`, `on_error`, `on_cancelled` or a socket reconnect.
+
+### Indicator (off by default)
+
+```tsx
+// context % + cost
+<ChatPanel usage />
+
+// context % only — never cost
+<ChatView usage={{ percentage: true }} />
+
+// cost for operators only
+<ChatView usage={{ percentage: true, cost: isAdmin }} />
+```
+
+| `usage` prop (`ChatView` / `ChatPanel`) | Shows |
+|---|---|
+| omitted / `false` (default) | Nothing |
+| `true` | Context percentage and cost |
+| `{ percentage?: boolean; cost?: boolean }` | Only the parts set to `true` (an omitted key is off) |
+
+It renders a small right-aligned caption under the composer — a thin meter with `Context 42%` (warning style from 80%, danger from 95%) and the conversation's total cost — once there is data. Style the row with `classNames.usage` (`classNames.view.usage` on `<ChatPanel />`) or the `aj-usage*` classes; the warning colour is the `--aj-warning` token and the danger colour is `--aj-destructive`.
+
+For a custom layout, render the same caption yourself:
+
+```tsx
+import { ContextUsageIndicator } from '@ajentify/chat/ui';
+
+<ContextUsageIndicator cost={false} className="my-usage" />
+```
+
+`<ContextUsageIndicator />` takes `{ percentage?: boolean; cost?: boolean; className?: string }` — both parts default to `true` here, since rendering it is the opt-in — and renders nothing when there is nothing to show.
 
 ## Theming
 

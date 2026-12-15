@@ -258,6 +258,50 @@ describe('TokenStreamingClient', () => {
     client.disconnect();
   });
 
+  it('emits on_context_usage with its params (0.10)', async () => {
+    const server = createMockServer();
+    const client = new TokenStreamingClient({
+      url: 'ws://test',
+      contextId: 'ctx_abc',
+      getAccessToken: async () => 'tok',
+      WebSocketImpl: MockWebSocket as unknown as typeof WebSocket,
+      autoReconnect: false,
+    });
+    const origOnSend = server.onSend;
+    server.onSend = (raw: string) => {
+      origOnSend(raw);
+      const msg = JSON.parse(raw) as { method: string; id?: string };
+      if (msg.method === 'connect_to_context' && msg.id) {
+        server.push({ id: msg.id, result: { success: true, agent: {} } });
+      }
+    };
+    const seen: unknown[] = [];
+    const errors: unknown[] = [];
+    client.on('on_context_usage', (p) => seen.push(p));
+    client.on('error', (e) => errors.push(e));
+
+    await client.connect();
+    server.push({
+      method: 'on_context_usage',
+      params: { context_percentage: 12.5, total_cost: 0.0418, invocation_cost: 0.0032 },
+    });
+    server.push({
+      method: 'on_context_usage',
+      params: { context_percentage: null, total_cost: null, invocation_cost: 0 },
+    });
+    // A frame without params still reaches listeners as an empty object.
+    server.push({ method: 'on_context_usage' });
+
+    expect(seen).toEqual([
+      { context_percentage: 12.5, total_cost: 0.0418, invocation_cost: 0.0032 },
+      { context_percentage: null, total_cost: null, invocation_cost: 0 },
+      {},
+    ]);
+    expect(errors).toEqual([]);
+
+    client.disconnect();
+  });
+
   it('stopInvocation() awaits the stop_invocation RPC reply', async () => {
     const server = createMockServer();
     const client = new TokenStreamingClient({

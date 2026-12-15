@@ -10,6 +10,7 @@ import { ChatHeader, type ChatHeaderClassNames } from './ChatHeader';
 import { ChatMessages, type ChatMessagesClassNames } from './ChatMessages';
 import { ChatInput, type ChatInputClassNames } from './ChatInput';
 import { ChatHistory, type ChatHistoryClassNames } from './ChatHistory';
+import { ContextUsageIndicator } from './ContextUsageIndicator';
 import { Button } from './primitives/Button';
 
 export interface ChatViewClassNames {
@@ -17,6 +18,8 @@ export interface ChatViewClassNames {
   body?: string;
   empty?: string;
   inputDock?: string;
+  /** The context-usage caption row under the composer (only rendered when `usage` is enabled). */
+  usage?: string;
   /** The floating error toast shown when something goes wrong. */
   toast?: string;
   header?: ChatHeaderClassNames;
@@ -73,6 +76,21 @@ export interface ChatViewProps {
    * Defaults to `8000` (8 seconds). Set to `0` to disable auto-dismiss.
    */
   toastDurationMs?: number;
+  /**
+   * Show the context-usage caption (`<ContextUsageIndicator />`) under the
+   * composer: how full the model's context window is and what the
+   * conversation has cost so far. **Off by default** — cost is
+   * operator-facing, so nothing is shown unless you ask for it.
+   *
+   *  - `false` / omitted: nothing is rendered.
+   *  - `true`: both the context percentage and the cost.
+   *  - `{ percentage?: boolean; cost?: boolean }`: only the parts set to
+   *    `true` (an omitted key is off, so `{ percentage: true }` never shows
+   *    cost).
+   *
+   * The row only appears once there is data (`useChat().usage`).
+   */
+  usage?: boolean | { percentage?: boolean; cost?: boolean };
 }
 
 /**
@@ -104,9 +122,15 @@ export function ChatView({
   hideToolRunningIndicator,
   inputPlaceholder,
   toastDurationMs = 8000,
+  usage = false,
 }: ChatViewProps): JSX.Element {
   const { hasContext, status } = useChat();
   const { createNew } = useContextHistory();
+  // Opt-in only: `true` enables both parts, the object form enables exactly
+  // the parts explicitly set to `true`.
+  const usageParts = typeof usage === 'object' && usage !== null ? usage : null;
+  const showUsagePercentage = usage === true || usageParts?.percentage === true;
+  const showUsageCost = usage === true || usageParts?.cost === true;
   const [showingHistory, setShowingHistory] = React.useState(false);
   const [creating, setCreating] = React.useState(false);
   const autoStartFailedRef = React.useRef(false);
@@ -279,6 +303,13 @@ export function ChatView({
             classNames={classNames?.input}
             placeholder={inputPlaceholder}
           />
+          {showUsagePercentage || showUsageCost ? (
+            <ContextUsageIndicator
+              percentage={showUsagePercentage}
+              cost={showUsageCost}
+              className={cn('aj-input-dock-usage', classNames?.usage)}
+            />
+          ) : null}
         </div>
       ) : null}
     </div>

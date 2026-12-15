@@ -6,6 +6,7 @@ import type {
   Agent,
   ChatMessage,
   ConnectionStatus,
+  ContextUsage,
   StopInvocationResult,
   SubagentRun,
 } from '../types';
@@ -50,6 +51,15 @@ export interface UseChatResult {
    */
   subagentRuns: Record<string, SubagentRun>;
   /**
+   * Context-window fill and cost of the current conversation, or `null` when
+   * nothing is known yet. Updated by the server's `on_context_usage` frame
+   * at the end of every turn in which the model ran, and seeded from the
+   * REST context when one is created or switched to. Format with
+   * `formatContextPercentage` / `formatUsageCost`. Cost is operator-facing:
+   * decide deliberately whether your end users should see it.
+   */
+  usage: ContextUsage | null;
+  /**
    * True while the agent is generating and `cancel()` would stop something
    * (`status === 'streaming'`).
    */
@@ -82,6 +92,7 @@ export function useChat(): UseChatResult {
   const creating = useStore(stores.currentContext, (s) => s.creating);
   const isDraft = useStore(stores.currentContext, (s) => s.isDraft);
   const subagentRuns = useStore(stores.currentContext, (s) => s.subagentRuns);
+  const usage = useStore(stores.currentContext, (s) => s.usage);
   const isCancelling = useStore(stores.currentContext, (s) => s.cancelling);
 
   const send = useCallback(
@@ -127,6 +138,7 @@ export function useChat(): UseChatResult {
     isPreparingNewChat: creating || isDraft,
     isWaitingForResponse,
     subagentRuns,
+    usage,
     canCancel: status === 'streaming',
     isCancelling,
     send,
