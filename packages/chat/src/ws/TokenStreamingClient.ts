@@ -108,6 +108,24 @@ export interface TokenStreamingEvents {
     child_context_id: string;
     status: SubagentTerminalStatus;
   }) => void;
+  /**
+   * Context-window and cost figures for the turn that is ending. Sent once
+   * per turn in which the model ran, just before the turn's terminal frame
+   * (`on_turn_complete` / `on_client_side_tool_calls` / `on_cancelled` /
+   * `on_error`). Older servers never send it.
+   *
+   * - `context_percentage`: how full the model's context window is after the
+   *   turn's last model call, 0–100 (may exceed 100). `null` = unknown.
+   * - `total_cost`: cumulative cost in USD of every LLM call made for this
+   *   context, sub-agent contexts it spawned included. `null` = nothing
+   *   recorded.
+   * - `invocation_cost`: cost in USD of this turn's own model calls.
+   */
+  on_context_usage: (params: {
+    context_percentage: number | null;
+    total_cost: number | null;
+    invocation_cost: number;
+  }) => void;
   agent_connected: (params: { agent: Agent; agent_speaks_first?: boolean }) => void;
 }
 
@@ -528,6 +546,9 @@ export class TokenStreamingClient {
         break;
       case 'on_subagent_complete':
         this.emit('on_subagent_complete', notification.params as never);
+        break;
+      case 'on_context_usage':
+        this.emit('on_context_usage', (notification.params ?? {}) as never);
         break;
       default:
         this.opts.debug?.('unknown notification', notification.method, notification.params);

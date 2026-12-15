@@ -6,6 +6,7 @@ import {
   type AgentEvent,
   type ChatMessage,
   type ConnectionStatus,
+  type ContextUsage,
   type CreateContextRequest,
   type FilteredContext,
   type FilteredContextMessage,
@@ -14,6 +15,7 @@ import {
   type TextMessage,
 } from '../types';
 import { uid } from '../lib/utils';
+import { contextUsageFromContext } from '../lib/contextUsage';
 import {
   TokenStreamingClient,
   DEFAULT_TOKEN_STREAMING_URL,
@@ -70,6 +72,19 @@ export interface CurrentContextStore {
    * `send_context_message` tool call + this map into a renderable card.
    */
   subagentRuns: Record<string, SubagentRun>;
+  /**
+   * Context-window fill and cost of the current conversation, or `null` when
+   * nothing is known yet. Seeded from the REST context (`context_percentage`
+   * / `total_cost`) when a context is created or switched to, then replaced
+   * by every `on_context_usage` frame (a `null` `total_cost` in a frame keeps
+   * the total already known). Reset to `null` wherever `subagentRuns` is
+   * (new chat / draft, switching context, hydration, `clear()`); it survives
+   * `on_turn_complete`, `on_error`, `on_cancelled` and socket reconnects.
+   *
+   * Operator-facing: the bundled UI only shows it when the host opts in
+   * (`<ChatView usage />`).
+   */
+  usage: ContextUsage | null;
   /**
    * True between `cancel()` being called and the server's `on_cancelled`
    * (or any other terminal frame) arriving. Lets the UI disable the stop
@@ -244,6 +259,7 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
     status: 'idle',
     error: null,
     subagentRuns: {},
+    usage: null,
     cancelling: false,
     creating: false,
     isDraft: false,
@@ -291,6 +307,7 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
           status: 'connecting',
           error: null,
           subagentRuns: {},
+          usage: null,
           cancelling: false,
           creating: true,
           isDraft: false,
@@ -304,6 +321,9 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
           if (created.messages?.length) {
             get().hydrateMessages(created.messages);
           }
+          // Seed usage from the REST context (after hydrateMessages, which
+          // resets it). The first on_context_usage frame replaces it.
+          set({ usage: contextUsageFromContext(created) });
         } catch (err) {
           // Roll the optimistic placeholder back so the UI doesn't get
           // pinned in a "creating" state if the backend rejects.
@@ -324,6 +344,7 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
         status: 'draft',
         error: null,
         subagentRuns: {},
+        usage: null,
         cancelling: false,
         creating: false,
         isDraft: true,
@@ -350,7 +371,9 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
         pendingResponse: null,
         cancelling: false,
         creating: false,
-        ...(hydratedMessages ? { messages: hydratedMessages, subagentRuns: {} } : {}),
+        ...(hydratedMessages
+          ? { messages: hydratedMessages, subagentRuns: {}, usage: null }
+          : {}),
       });
 
       const contextsStore = options.contextsStore;
@@ -665,6 +688,21 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
         });
       });
 
+      // Context-window fill + cost, sent once per turn in which the model
+      // ran, just before the turn's terminal frame. A null total_cost means
+      // "nothing recorded for this frame" and must not erase a known total.
+      client.on('on_context_usage', (params) => {
+        if (isStale()) return;
+        const prev = get().usage;
+        set({
+          usage: {
+            contextPercentage: params.context_percentage ?? null,
+            totalCost: params.total_cost ?? prev?.totalCost ?? null,
+            lastInvocationCost: params.invocation_cost ?? null,
+          },
+        });
+      });
+
       // Server-side turn failure (surfaced explicitly because add_message is
       // fire-and-forget and no RPC error reply is sent).
       client.on('on_error', ({ message }) => {
@@ -777,7 +815,11 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
     },
 
     hydrateMessages(messages) {
-      set({ messages: filteredMessagesToChatMessages(messages), subagentRuns: {} });
+      set({
+        messages: filteredMessagesToChatMessages(messages),
+        subagentRuns: {},
+        usage: null,
+      });
     },
 
     async sendMessage(text) {
@@ -813,6 +855,9 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
             .getState()
             .createContext(stagedRequest);
           await get().connect(created.context_id);
+          // Seed usage from the REST context; the first on_context_usage
+          // frame replaces it.
+          set({ usage: contextUsageFromContext(created) });
           // create_context occasionally returns server-side messages
           // (prompt-args setups, etc.). Slot them in *before* the
           // optimistic human message we already showed.
@@ -937,6 +982,7 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
         status: 'idle',
         error: null,
         subagentRuns: {},
+        usage: null,
         cancelling: false,
         creating: false,
         isDraft: false,

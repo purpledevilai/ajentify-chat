@@ -959,4 +959,335 @@ describe('currentContextStore', () => {
       expect(current.getState().subagentRuns).toEqual({});
     });
   });
+
+  describe('0.10: context usage', () => {
+    async function connectAndSend(opts: Parameters<typeof setupStores>[0] = {}) {
+      const setup = setupStores(opts);
+      autoRespond(setup.server);
+      await setup.current.getState().startNewContext();
+      await setup.current.getState().sendMessage('hi');
+      return setup;
+    }
+
+    function pushUsage(
+      server: ReturnType<typeof createMockServer>,
+      params: Record<string, unknown>
+    ) {
+      server.push({ method: 'on_context_usage', params });
+    }
+
+    it('starts as null and stays null until something is known', async () => {
+      const { current } = setupStores();
+      expect(current.getState().usage).toBeNull();
+
+      await current.getState().startNewContext();
+      expect(current.getState().usage).toBeNull();
+    });
+
+    it('on_context_usage sets usage from the frame', async () => {
+      const { current, server } = await connectAndSend();
+      expect(current.getState().usage).toBeNull();
+
+      pushUsage(server, { context_percentage: 12.5, total_cost: 0.0418, invocation_cost: 0.0032 });
+
+      expect(current.getState().usage).toEqual({
+        contextPercentage: 12.5,
+        totalCost: 0.0418,
+        lastInvocationCost: 0.0032,
+      });
+      // The frame does not end the turn; the terminal frame still does.
+      expect(current.getState().status).toBe('streaming');
+
+      current.getState().disconnect();
+    });
+
+    it('each frame replaces the previous figures', async () => {
+      const { current, server } = await connectAndSend();
+      pushUsage(server, { context_percentage: 10, total_cost: 0.01, invocation_cost: 0.01 });
+      pushUsage(server, { context_percentage: 14, total_cost: 0.03, invocation_cost: 0.02 });
+
+      expect(current.getState().usage).toEqual({
+        contextPercentage: 14,
+        totalCost: 0.03,
+        lastInvocationCost: 0.02,
+      });
+
+      current.getState().disconnect();
+    });
+
+    it('a null total_cost keeps the total already known', async () => {
+      const { current, server } = await connectAndSend();
+      pushUsage(server, { context_percentage: 10, total_cost: 0.05, invocation_cost: 0.05 });
+      pushUsage(server, { context_percentage: null, total_cost: null, invocation_cost: 0.002 });
+
+      expect(current.getState().usage).toEqual({
+        contextPercentage: null,
+        totalCost: 0.05,
+        lastInvocationCost: 0.002,
+      });
+
+      current.getState().disconnect();
+    });
+
+    it('a null total_cost with no known total leaves it null', async () => {
+      const { current, server } = await connectAndSend();
+      pushUsage(server, { context_percentage: 3, total_cost: null, invocation_cost: 0 });
+
+      expect(current.getState().usage).toEqual({
+        contextPercentage: 3,
+        totalCost: null,
+        lastInvocationCost: 0,
+      });
+
+      current.getState().disconnect();
+    });
+
+    it('tolerates a frame with missing fields', async () => {
+      const { current, server } = await connectAndSend();
+      pushUsage(server, { context_percentage: 10, total_cost: 0.05, invocation_cost: 0.05 });
+      server.push({ method: 'on_context_usage' });
+
+      expect(current.getState().usage).toEqual({
+        contextPercentage: null,
+        totalCost: 0.05,
+        lastInvocationCost: null,
+      });
+
+      current.getState().disconnect();
+    });
+
+    it('is not cleared by on_turn_complete, on_error or on_cancelled', async () => {
+      const { current, server } = await connectAndSend();
+      const expected = { contextPercentage: 42, totalCost: 0.13, lastInvocationCost: 0.01 };
+      pushUsage(server, { context_percentage: 42, total_cost: 0.13, invocation_cost: 0.01 });
+
+      server.push({ method: 'on_turn_complete', params: {} });
+      expect(current.getState().status).toBe('connected');
+      expect(current.getState().usage).toEqual(expected);
+
+      server.push({ method: 'on_cancelled', params: { response_id: null } });
+      expect(current.getState().usage).toEqual(expected);
+
+      server.push({ method: 'on_error', params: { message: 'boom' } });
+      expect(current.getState().status).toBe('error');
+      expect(current.getState().usage).toEqual(expected);
+
+      current.getState().clearError();
+      expect(current.getState().usage).toEqual(expected);
+
+      current.getState().disconnect();
+    });
+
+    it('survives a dropped socket and a manual reconnect to the same context', async () => {
+      const { current, server } = await connectAndSend();
+      const expected = { contextPercentage: 42, totalCost: 0.13, lastInvocationCost: 0.01 };
+      pushUsage(server, { context_percentage: 42, total_cost: 0.13, invocation_cost: 0.01 });
+      server.push({ method: 'on_turn_complete', params: {} });
+
+      server.close(1006, 'dropped', false);
+      await Promise.resolve();
+      expect(current.getState().status).toBe('disconnected');
+      expect(current.getState().usage).toEqual(expected);
+
+      // connect() without hydrated messages keeps the conversation, and its usage.
+      await current.getState().connect('ctx_new');
+      expect(current.getState().contextId).toBe('ctx_new');
+      expect(current.getState().messages).toHaveLength(1);
+      expect(current.getState().usage).toEqual(expected);
+
+      current.getState().disconnect();
+      expect(current.getState().usage).toEqual(expected);
+    });
+
+    it('survives the client auto-reconnecting the socket', async () => {
+      const server = createMockServer();
+      autoRespond(server);
+      const contexts = createContextsStore({ onProxy: makeProxy(), storage: null });
+      const current = createCurrentContextStore({
+        contextsStore: contexts,
+        clientSideToolsStore: createClientSideToolsStore(),
+        WebSocketImpl: MockWebSocket as unknown as typeof WebSocket,
+        reconnect: { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 1 },
+      });
+      await current.getState().startNewContext();
+      await current.getState().sendMessage('hi');
+      const expected = { contextPercentage: 42, totalCost: 0.13, lastInvocationCost: 0.01 };
+      pushUsage(server, { context_percentage: 42, total_cost: 0.13, invocation_cost: 0.01 });
+      server.push({ method: 'on_turn_complete', params: {} });
+      const connectsBefore = parseFrames(server).filter(
+        (f) => f.method === 'connect_to_context'
+      ).length;
+
+      server.close(1006, 'dropped', false);
+
+      await vi.waitFor(() => {
+        const connects = parseFrames(server).filter((f) => f.method === 'connect_to_context');
+        expect(connects).toHaveLength(connectsBefore + 1);
+        expect(current.getState().status).not.toBe('connecting');
+      });
+      expect(current.getState().contextId).toBe('ctx_new');
+      expect(current.getState().usage).toEqual(expected);
+
+      current.getState().disconnect();
+    });
+
+    it('is reset by a new chat (draft)', async () => {
+      const { current, server } = await connectAndSend();
+      pushUsage(server, { context_percentage: 42, total_cost: 0.13, invocation_cost: 0.01 });
+      server.push({ method: 'on_turn_complete', params: {} });
+      expect(current.getState().usage).not.toBeNull();
+
+      await current.getState().startNewContext();
+
+      expect(current.getState().isDraft).toBe(true);
+      expect(current.getState().usage).toBeNull();
+    });
+
+    it('is reset by clear(), by hydration and by connecting to another context with its messages', async () => {
+      const frame = { context_percentage: 42, total_cost: 0.13, invocation_cost: 0.01 };
+
+      const a = await connectAndSend();
+      pushUsage(a.server, frame);
+      a.current.getState().clear();
+      expect(a.current.getState().usage).toBeNull();
+
+      const b = await connectAndSend();
+      pushUsage(b.server, frame);
+      b.current.getState().hydrateMessages([{ sender: 'human', message: 'older' }]);
+      expect(b.current.getState().usage).toBeNull();
+      b.current.getState().disconnect();
+
+      const c = await connectAndSend();
+      pushUsage(c.server, frame);
+      await c.current.getState().connect('ctx_other', []);
+      expect(c.current.getState().contextId).toBe('ctx_other');
+      expect(c.current.getState().usage).toBeNull();
+      c.current.getState().disconnect();
+    });
+
+    it('ignores a frame from the socket of a context that was left', async () => {
+      const { current, server } = await connectAndSend();
+      const stale = server.client;
+      await current.getState().startNewContext();
+
+      // The old socket is closed, so emulate a late frame on it directly.
+      stale?.onmessage?.({
+        data: JSON.stringify({
+          method: 'on_context_usage',
+          params: { context_percentage: 42, total_cost: 0.13, invocation_cost: 0.01 },
+        }),
+      });
+
+      expect(current.getState().usage).toBeNull();
+    });
+
+    describe('seeding from create_context', () => {
+      it('draft materialization takes context_percentage / total_cost from the result', async () => {
+        const proxy = makeProxy({
+          create_context: () => ({
+            context_id: 'ctx_new',
+            agent_id: 'a1',
+            client_api_key: 'key_xyz',
+            context_percentage: 7.5,
+            total_cost: 0.02,
+          }),
+        });
+        const { current, server } = await connectAndSend({ proxy });
+
+        expect(current.getState().usage).toEqual({
+          contextPercentage: 7.5,
+          totalCost: 0.02,
+          lastInvocationCost: null,
+        });
+
+        // The first frame of the session then replaces the seed.
+        pushUsage(server, { context_percentage: 9, total_cost: 0.03, invocation_cost: 0.01 });
+        expect(current.getState().usage).toEqual({
+          contextPercentage: 9,
+          totalCost: 0.03,
+          lastInvocationCost: 0.01,
+        });
+
+        current.getState().disconnect();
+      });
+
+      it('seeds with only one of the two fields present', async () => {
+        const proxy = makeProxy({
+          create_context: () => ({
+            context_id: 'ctx_new',
+            agent_id: 'a1',
+            client_api_key: 'key_xyz',
+            context_percentage: null,
+            total_cost: 0,
+          }),
+        });
+        const { current } = await connectAndSend({ proxy });
+
+        expect(current.getState().usage).toEqual({
+          contextPercentage: null,
+          totalCost: 0,
+          lastInvocationCost: null,
+        });
+
+        current.getState().disconnect();
+      });
+
+      it('leaves usage null when the result carries neither field (older API)', async () => {
+        const { current } = await connectAndSend();
+        expect(current.getState().usage).toBeNull();
+        current.getState().disconnect();
+
+        const proxy = makeProxy({
+          create_context: () => ({
+            context_id: 'ctx_new',
+            agent_id: 'a1',
+            client_api_key: 'key_xyz',
+            context_percentage: null,
+            total_cost: null,
+          }),
+        });
+        const nulls = await connectAndSend({ proxy });
+        expect(nulls.current.getState().usage).toBeNull();
+        nulls.current.getState().disconnect();
+      });
+
+      it('agentSpeaksFirst (eager) seeds after hydrating the returned messages', async () => {
+        const proxy = makeProxy({
+          create_context: () => ({
+            context_id: 'ctx_new',
+            agent_id: 'a1',
+            client_api_key: 'key_xyz',
+            messages: [{ sender: 'ai', message: 'Welcome!' }],
+            context_percentage: 2,
+            total_cost: 0.001,
+          }),
+        });
+        const { current, server } = setupStores({ agentSpeaksFirst: true, proxy });
+        autoRespond(server);
+
+        await current.getState().startNewContext();
+
+        expect(current.getState().messages).toHaveLength(1);
+        expect(current.getState().usage).toEqual({
+          contextPercentage: 2,
+          totalCost: 0.001,
+          lastInvocationCost: null,
+        });
+
+        current.getState().disconnect();
+      });
+
+      it('agentSpeaksFirst (eager) leaves usage null without the fields', async () => {
+        const { current, server } = setupStores({ agentSpeaksFirst: true });
+        autoRespond(server);
+
+        await current.getState().startNewContext();
+
+        expect(current.getState().contextId).toBe('ctx_new');
+        expect(current.getState().usage).toBeNull();
+
+        current.getState().disconnect();
+      });
+    });
+  });
 });

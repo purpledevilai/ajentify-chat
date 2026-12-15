@@ -48,6 +48,9 @@ export {
   replyOriginalToolCallId,
 } from './lib/subagents';
 
+// Context usage formatters (headless; the bundled <ContextUsageIndicator /> uses the same ones)
+export { formatContextPercentage, formatUsageCost } from './lib/contextUsage';
+
 // Text edits (the platform-wide `edits` contract; byte-identical with @ajentify/sdk + @ajentify/voice)
 export {
   applyEdits,

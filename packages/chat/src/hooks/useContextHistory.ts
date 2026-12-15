@@ -4,6 +4,7 @@ import { useCallback } from 'react';
 import { useStore } from 'zustand';
 import type { CreateContextRequest, HistoryContext } from '../types';
 import { useAjentifyStores } from './useAjentify';
+import { contextUsageFromContext } from '../lib/contextUsage';
 
 export interface UseContextHistoryResult {
   history: HistoryContext[];
@@ -89,6 +90,7 @@ export function useContextHistory(): UseContextHistoryResult {
         status: 'connecting',
         error: null,
         subagentRuns: {},
+        usage: null,
         cancelling: false,
         creating: false,
         isDraft: false,
@@ -102,6 +104,9 @@ export function useContextHistory(): UseContextHistoryResult {
       const hydrated = ctx.messages ?? [];
       await stores.currentContext.getState().connect(contextId, undefined);
       stores.currentContext.getState().hydrateMessages(hydrated);
+      // Seed usage from the REST context (after hydrateMessages, which
+      // resets it). The next on_context_usage frame replaces it.
+      stores.currentContext.setState({ usage: contextUsageFromContext(ctx) });
     },
     [stores]
   );

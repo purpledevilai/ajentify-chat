@@ -1,5 +1,72 @@
 # Changelog
 
+## 0.10.0 — context usage
+
+Additive. The SDK now tracks how full the model's context window is and what
+the conversation has cost, and ships an **opt-in** indicator for it. Nothing
+is shown unless the host asks: cost is operator-facing information and this
+package runs inside end-user-facing chat widgets.
+
+> Needs a connect server that sends `on_context_usage`. Older servers simply
+> never send it; `usage` then only carries what the REST context had
+> (`context_percentage` / `total_cost`), or stays `null`.
+
+### New server → client frame (`TokenStreamingEvents`)
+
+- **`on_context_usage { context_percentage, total_cost, invocation_cost }`** —
+  sent once per turn in which the model ran, just before the turn's terminal
+  frame (`on_turn_complete` / `on_client_side_tool_calls` / `on_cancelled` /
+  `on_error`).
+  - `context_percentage` (`number | null`): how full the context window is
+    after the turn's last model call, 0–100 (can exceed 100). `null` = unknown.
+  - `total_cost` (`number | null`): cumulative cost in USD of every LLM call
+    made for the context, sub-agent contexts it spawned included. `null` =
+    nothing recorded.
+  - `invocation_cost` (`number`): cost in USD of this turn's own model calls.
+
+### Store + hook
+
+- **`currentContext.usage: ContextUsage | null`** (`null` = nothing known yet)
+  and **`useChat().usage`**:
+  `{ contextPercentage, totalCost, lastInvocationCost }`.
+  - Every `on_context_usage` frame replaces it. A `null` `total_cost` in a
+    frame keeps the total already known.
+  - Seeded from the REST context when one is created (`create_context`) or
+    switched to (`useContextHistory().switchTo` → `get_context`): if
+    `context_percentage` or `total_cost` is a number, `usage` starts as
+    `{ contextPercentage, totalCost, lastInvocationCost: null }`.
+  - Reset to `null` wherever `subagentRuns` is: new chat / draft, switching
+    context, `hydrateMessages()`, `connect(id, hydratedMessages)`, `clear()`.
+    It survives `on_turn_complete`, `on_error`, `on_cancelled`, `disconnect()`
+    and socket reconnects to the same context.
+- `FilteredContext` / `CreateContextResponse`: `context_percentage` is now
+  `number | null` and there is a new `total_cost?: number | null`.
+
+### Opt-in UI
+
+- **`<ChatView usage />` / `<ChatPanel usage />`** — new prop
+  `usage?: boolean | { percentage?: boolean; cost?: boolean }`, **default
+  `false`**. `true` shows both parts; the object form shows only the parts set
+  to `true` (`{ percentage: true }` never shows cost). Renders a small
+  right-aligned caption under the composer, inside the input dock, once there
+  is data. New `classNames.usage` slot.
+- **`<ContextUsageIndicator />`** (`@ajentify/chat/ui`) — the caption itself,
+  for custom layouts. Props `{ percentage?: boolean; cost?: boolean;
+  className?: string }` (both parts default to `true` here: rendering the
+  component is the opt-in). A thin meter (`role="meter"`) plus `Context 42%`
+  — warning style from 80%, danger from 95% — and the conversation's total
+  cost (`$0.13`). Renders nothing when there is nothing to show.
+- **`formatContextPercentage(n)`** / **`formatUsageCost(n)`** — the pure
+  formatters the indicator uses, for hosts with their own UI. Whole-number
+  percent with `<1%` below one; USD with two fraction digits, up to four below
+  one cent. Both return `null` for an unknown value.
+- New CSS classes `aj-usage*` and one new token, **`--aj-warning`** (the
+  danger style uses `--aj-destructive`).
+
+### New types
+
+`ContextUsage`, `ContextUsageIndicatorProps`.
+
 ## 0.9.0 — `get_page_state` / `get_page_actions`
 
 Additive. Two narrower page-read tools so an agent can re-read what is on
