@@ -46,14 +46,20 @@ reconnects `/ws` to the same context and reloads its messages from the server
 ### Hook + store
 
 - **`useVoiceCall()`** →
-  `{ available, status, isMuted, error, start, end, toggleMute }`
-  (`UseVoiceCallResult`). `status` is `'idle' | 'connecting' | 'active' |
-  'ending'` (`VoiceCallStatus`). `available` is `true` only when `start()`
-  would start a call right now: voice enabled, a browser with
-  `RTCPeerConnection` and `navigator.mediaDevices`, no call running, and the
-  chat a draft or an idle conversation. `start()` / `end()` never reject:
-  failures land in `error` (a sentence for the user) and in `onError`. Safe
-  during server rendering and when voice is not enabled.
+  `{ enabled, supported, available, status, isMuted, error, start, end,
+  toggleMute }` (`UseVoiceCallResult`). `status` is `'idle' | 'connecting' |
+  'active' | 'ending'` (`VoiceCallStatus`). `enabled`: voice is turned on in
+  the provider config. `supported`: this browser has `RTCPeerConnection` and
+  `navigator.mediaDevices` (always `false` during server rendering and
+  hydration). `available` is `true` only when `start()` would start a call
+  right now: `enabled`, `supported`, no call running, and the chat a draft
+  or an idle conversation; so with the first two `true`, `available: false`
+  means "not right now". `start()` / `end()` never reject: failures land in
+  `error` (a sentence for the user) and in `onError`. Safe during server
+  rendering, when voice is not enabled, and under React StrictMode (a draft
+  can take a call whatever its `status`: the provider's clean-up, which
+  StrictMode runs once right after mount in development, leaves a new chat
+  `'disconnected'`).
 - **`stores.voiceCall`** — a fifth store on `AjentifyStores`
   (`VoiceCallStore`: `enabled`, `status`, `isMuted`, `error`, `start()`,
   `end()`, `toggleMute()`, `isSupported()`), built by the new
@@ -69,7 +75,14 @@ reconnects `/ws` to the same context and reloads its messages from the server
 - A call ends, without the reload, as soon as the conversation changes:
   `startNewContext()` / `createNew()`, `switchTo()`, `connect()`, `clear()` /
   `clearCurrent()`, `disconnect()`, provider unmount. `deleteContext()` of the
-  current conversation hangs up first, then deletes.
+  current conversation hangs up first, then deletes. `startNewContext()` /
+  `createNew()` are never a no-op during a call: their "already a fresh chat"
+  shortcut only applies when no call is being set up or running.
+- **`startNewContext(req?, options?)`** / **`createNew(req?, options?)`**:
+  new optional second argument `{ eager?: boolean }`
+  (`StartNewContextOptions`) that overrides the provider's `agentSpeaksFirst`
+  for that one call. `{ eager: false }` stages a draft for an agent that
+  speaks first, e.g. right before `useVoiceCall().start()`.
 - A call that drops by itself (voice socket closed, peer connection failed)
   ends the same way as `end()`, with `error` set.
 
@@ -85,7 +98,11 @@ reconnects `/ws` to the same context and reloads its messages from the server
 - **`<ChatView autoStartCall />` / `<ChatPanel autoStartCall />`**: new prop
   `autoStartCall?: boolean` (default `false`). Starts one call per mount, once
   the chat is ready; never a second one on re-render, after a hang-up or after
-  a failure.
+  a failure. With `agentSpeaksFirst: true` the view then opens straight into
+  the call: it stages a draft instead of creating the conversation and
+  connecting `/ws` first, so the greeting is spoken on the call and not
+  written beforehand (unless voice is not enabled or the browser cannot make
+  calls, where the written greeting happens as usual).
 - `<ChatView />` shows a call that failed or dropped in its error toast, and
   hangs up when it unmounts (closing a `<ChatPanel />` unmounts it).
 - `<ChatMessages />`: an empty conversation shows "Starting the call…" / "You
@@ -104,7 +121,7 @@ the package has no dependency on `@ajentify/voice`.
 ### New types
 
 `AjentifyVoiceConfig`, `VoiceCallStatus`, `UseVoiceCallResult`,
-`VoiceCallStore`, `VoiceCallStoreOptions`.
+`VoiceCallStore`, `VoiceCallStoreOptions`, `StartNewContextOptions`.
 
 ### Notes for existing hosts
 

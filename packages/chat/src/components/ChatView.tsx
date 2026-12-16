@@ -99,6 +99,12 @@ export interface ChatViewProps {
    * that opens the chat. At most one call is started per mount: hanging up,
    * or a call that fails, does not start another. Does nothing unless the
    * provider has `voice: { enabled: true }`. Defaults to `false`.
+   *
+   * With `agentSpeaksFirst: true` on the provider, the new chat this view
+   * makes on mount is then a plain draft: the context is created by the
+   * call and the agent greets aloud, instead of the view first connecting
+   * the text socket for a written greeting. (When voice is not enabled or
+   * the browser cannot make calls, the written greeting happens as usual.)
    */
   autoStartCall?: boolean;
 }
@@ -251,12 +257,26 @@ export function ChatView({
     if (hasContext || creating) return;
     if (autoStartFailedRef.current) return;
     setCreating(true);
-    createNew()
+    // Opening straight into a call (`autoStartCall`, not fired yet, and a
+    // call is possible here): stage a plain draft even for an agent that
+    // speaks first. The call creates the context and the agent greets
+    // aloud; an eager create + `/ws` connect would produce a written
+    // greeting first and hold the call back until that turn is over.
+    const voiceCall = voiceCallStoreOf(stores).getState();
+    const callFirst =
+      autoStartCall &&
+      !autoStartedRef.current &&
+      voiceCall.enabled &&
+      voiceCall.isSupported();
+    const starting = callFirst
+      ? stores.currentContext.getState().startNewContext(undefined, { eager: false })
+      : createNew();
+    starting
       .catch(() => {
         autoStartFailedRef.current = true;
       })
       .finally(() => setCreating(false));
-  }, [hasContext, creating, createNew]);
+  }, [hasContext, creating, createNew, autoStartCall, stores]);
 
   const onStartChat = React.useCallback(async () => {
     autoStartFailedRef.current = false;

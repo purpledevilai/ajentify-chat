@@ -126,6 +126,14 @@ type SubagentCompleteParams = Parameters<
   TokenStreamingEvents['on_subagent_complete']
 >[0];
 
+export interface StartNewContextOptions {
+  /**
+   * Create the context and connect right away (`true`), or only stage a
+   * local draft (`false`). Defaults to the provider's `agentSpeaksFirst`.
+   */
+  eager?: boolean;
+}
+
 export interface CurrentContextStore {
   contextId: string | null;
   agent: Agent | null;
@@ -198,9 +206,20 @@ export interface CurrentContextStore {
    *
    * Idempotent: calling on an already-fresh chat (empty draft, or empty
    * connected context with no streaming activity) is a no-op so users
-   * spamming "+" don't churn through empty contexts.
+   * spamming "+" don't churn through empty contexts. A chat with a voice
+   * call on it (being set up or running) is never fresh: the call ends and
+   * a new chat is started, even when nothing has been said yet.
+   *
+   * `options.eager` overrides the provider's `agentSpeaksFirst` for this
+   * one call: `false` stages a draft even for an agent that speaks first
+   * (`<ChatView autoStartCall />` does this so the greeting comes from the
+   * voice call instead of a written message), `true` creates and connects
+   * right away.
    */
-  startNewContext: (req?: CreateContextRequest) => Promise<void>;
+  startNewContext: (
+    req?: CreateContextRequest,
+    options?: StartNewContextOptions
+  ) => Promise<void>;
 
   /**
    * Open the WebSocket and connect to `contextId`. If `hydratedMessages` is
@@ -581,7 +600,7 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
     isDraft: false,
     draftRequest: null,
 
-    async startNewContext(req) {
+    async startNewContext(req, startOptions) {
       // Idempotency: skip if we're already sitting in a fresh chat. Three
       // cases count as "fresh enough that a re-init would be churn":
       //   1. We're already in an empty draft (the lazy default).
@@ -598,7 +617,13 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
         Boolean(s.contextId) &&
         s.messages.length === 0 &&
         !s.pendingResponse;
-      if (inFreshDraft || inFreshConnected || s.creating) return;
+      // None of that applies while a voice call is registered: transcripts
+      // only land once a turn is complete, so an empty list says nothing
+      // about a conversation with a call on it, and "new chat" during a call
+      // must always mean "leave this call".
+      if (!callSession && (inFreshDraft || inFreshConnected || s.creating)) {
+        return;
+      }
 
       // Leaving the current context: a voice call on it ends first.
       interruptCall();
@@ -614,7 +639,7 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
       }
       seenToolCallIds.clear();
 
-      if (options.agentSpeaksFirst) {
+      if (startOptions?.eager ?? options.agentSpeaksFirst) {
         // Eager flow: create + connect now so the agent can stream its
         // first message before the user types anything.
         set({
@@ -1226,7 +1251,18 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
           }
           if (!live()) {
             // The chat moved on while the request was in flight; the context
-            // that was just created is left unused.
+            // that was just created is left unused. `createContext()` made
+            // it the contexts store's current one: point that back at what
+            // the chat is on now.
+            const contexts = options.contextsStore.getState();
+            const chatContextId = get().contextId;
+            if (
+              contexts.contextId === created.context_id &&
+              chatContextId !== created.context_id
+            ) {
+              if (chatContextId) contexts.setCurrentContext(chatContextId, null);
+              else contexts.clearCurrentContext();
+            }
             throw new AjentifyError(
               'The chat changed while the voice call was starting',
               'transport'

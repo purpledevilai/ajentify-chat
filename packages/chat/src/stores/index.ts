@@ -3,6 +3,7 @@ export {
   createCurrentContextStore,
   type CurrentContextStore,
   type CurrentContextStoreOptions,
+  type StartNewContextOptions,
 } from './currentContextStore';
 export {
   createContextsStore,

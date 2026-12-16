@@ -8,11 +8,24 @@ import { useAjentifyStores } from './useAjentify';
 
 export interface UseVoiceCallResult {
   /**
-   * `true` when `start()` would start a call right now: voice is enabled in
-   * the provider config (`voice: { enabled: true }`), the browser has
-   * `RTCPeerConnection` and `navigator.mediaDevices`, no call is running or
-   * being torn down, and the chat is a draft or an idle conversation (not
-   * connecting, streaming or waiting on client-side tools).
+   * Whether the host turned voice on (`voice: { enabled: true }` on the
+   * provider). `false` means: do not show any call UI. Fixed for the life of
+   * the provider, and the same on the server and in the browser.
+   */
+  enabled: boolean;
+  /**
+   * Whether this browser can make a call (`RTCPeerConnection` and
+   * `navigator.mediaDevices`; the latter needs https or localhost). It says
+   * nothing about `enabled`. Always `false` during server rendering and
+   * hydration, then the real answer.
+   */
+  supported: boolean;
+  /**
+   * `true` when `start()` would start a call right now: `enabled`,
+   * `supported`, no call running or being torn down, and the chat is a new
+   * chat or an idle conversation (not connecting, streaming or waiting on
+   * client-side tools). With `enabled` and `supported` both `true`, a
+   * `false` here means "not right now".
    *
    * It is `false` during a call: render the in-call controls from `status`,
    * and use `available` only to enable the "start call" button. Always
@@ -55,6 +68,7 @@ const notOnServer = () => false;
  *
  * Safe to call when voice is not enabled and during server rendering: it
  * then returns `available: false`, `status: 'idle'` and no-op actions.
+ * `enabled` and `supported` say why `available` is `false`.
  */
 export function useVoiceCall(): UseVoiceCallResult {
   const stores = useAjentifyStores();
@@ -81,6 +95,8 @@ export function useVoiceCall(): UseVoiceCallResult {
   );
 
   return {
+    enabled,
+    supported,
     available: enabled && supported && status === 'idle' && chatReady,
     status,
     isMuted,

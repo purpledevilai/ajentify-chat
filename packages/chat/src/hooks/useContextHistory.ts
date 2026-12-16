@@ -3,6 +3,7 @@
 import { useCallback } from 'react';
 import { useStore } from 'zustand';
 import type { CreateContextRequest, HistoryContext } from '../types';
+import type { StartNewContextOptions } from '../stores/currentContextStore';
 import { useAjentifyStores } from './useAjentify';
 import { openContextFromServer } from '../stores/openContext';
 import { voiceCallStoreOf } from '../stores/voiceCallStore';
@@ -37,9 +38,17 @@ export interface UseContextHistoryResult {
    *
    * If the provider is configured with `agentSpeaksFirst: true`, this
    * eagerly calls `create_context` and connects the WebSocket. Idempotent:
-   * spamming the "+" button on an already-fresh chat is a no-op.
+   * spamming the "+" button on an already-fresh chat is a no-op, except
+   * during a voice call, which it always ends (see `useVoiceCall`).
+   *
+   * `options.eager` overrides `agentSpeaksFirst` for this one call, e.g.
+   * `createNew(undefined, { eager: false })` to stage a draft you are about
+   * to start a voice call on.
    */
-  createNew: (req?: CreateContextRequest) => Promise<void>;
+  createNew: (
+    req?: CreateContextRequest,
+    options?: StartNewContextOptions
+  ) => Promise<void>;
   /** Clear the active context locally and disconnect. */
   clearCurrent: () => void;
   /**
@@ -106,13 +115,16 @@ export function useContextHistory(): UseContextHistoryResult {
   );
 
   const createNew = useCallback(
-    async (req?: CreateContextRequest): Promise<void> => {
+    async (
+      req?: CreateContextRequest,
+      options?: StartNewContextOptions
+    ): Promise<void> => {
       // The store handles all the nuance: idempotency for spam-clicks,
       // eager vs. draft (deferred) creation based on the provider's
       // `agentSpeaksFirst` config, WebSocket teardown, and rollback on
       // failure. Custom UIs that don't use this hook get the same
       // behavior by calling `currentContext.startNewContext()` directly.
-      await stores.currentContext.getState().startNewContext(req);
+      await stores.currentContext.getState().startNewContext(req, options);
     },
     [stores]
   );

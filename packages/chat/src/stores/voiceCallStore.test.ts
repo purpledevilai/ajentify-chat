@@ -979,17 +979,92 @@ describe('voiceCall store: anything that changes the current context ends the ca
     expect(ctx.chat.getState()).toMatchObject({ status: 'idle', contextId: null });
   });
 
-  it('"new chat" on a conversation that is still empty is a no-op, so the call goes on', async () => {
+  it('"new chat" ends a call even when nothing has been said yet (the idempotency guard does not apply)', async () => {
     const ctx = setup();
     await ctx.chat.getState().startNewContext();
     await ctx.voice.getState().start();
-    expect(ctx.chat.getState().messages).toHaveLength(0);
+    const call = ctx.realtime.last();
+    // An empty connected conversation: in text mode "new chat" is a no-op here.
+    expect(ctx.chat.getState()).toMatchObject({ status: 'in_call', contextId: 'ctx_new', messages: [] });
 
     await ctx.chat.getState().startNewContext();
 
-    expect(ctx.voice.getState().status).toBe('active');
-    expect(ctx.chat.getState()).toMatchObject({ status: 'in_call', contextId: 'ctx_new' });
-    await ctx.voice.getState().end();
+    expect(call.store.getState().isConnected).toBe(false);
+    expect(ctx.voice.getState()).toMatchObject({ status: 'idle', error: null });
+    expect(ctx.chat.getState()).toMatchObject({ status: 'draft', contextId: null, isDraft: true });
+    expect(ctx.errors).toEqual([]);
+
+    // Without a call the guard is what it was: a fresh draft stays put.
+    const draftRequest = ctx.chat.getState().draftRequest;
+    await ctx.chat.getState().startNewContext({ user_defined: { ignored: true } });
+    expect(ctx.chat.getState().draftRequest).toBe(draftRequest);
+  });
+
+  it('"new chat" while the call is still creating its context ends the call and leaves a clean draft', async () => {
+    let created: (value: unknown) => void = () => {};
+    const proxy = makeProxy({
+      create_context: () => new Promise((resolve) => { created = resolve; }),
+    });
+    const ctx = setup({ proxy });
+    await ctx.chat.getState().startNewContext();
+    const starting = ctx.voice.getState().start();
+    await tick();
+    expect(ctx.voice.getState().status).toBe('connecting');
+    expect(ctx.chat.getState()).toMatchObject({ isDraft: true, creating: true });
+
+    await ctx.chat.getState().startNewContext();
+
+    expect(ctx.voice.getState().status).toBe('idle');
+    expect(ctx.chat.getState()).toMatchObject({ status: 'draft', isDraft: true, creating: false, contextId: null });
+
+    // The request that was in flight lands: its context is not adopted,
+    // neither by the chat nor as the contexts store's current one.
+    created({ context_id: 'ctx_orphan', agent_id: 'a1' });
+    await starting;
+    await tick();
+    expect(ctx.realtime.instances).toHaveLength(0);
+    expect(ctx.voice.getState()).toMatchObject({ status: 'idle', error: null });
+    expect(ctx.chat.getState()).toMatchObject({ status: 'draft', isDraft: true, creating: false, contextId: null });
+    expect(ctx.stores.contexts.getState().contextId).toBeNull();
+    expect(ctx.errors).toEqual([]);
+  });
+
+  it('startNewContext(req, { eager }) overrides agentSpeaksFirst for one call', async () => {
+    const proxy = makeProxy();
+    const server = createMockServer();
+    const record = server.onSend;
+    server.onSend = (raw: string) => {
+      record(raw);
+      const msg = JSON.parse(raw) as { method: string; id?: string };
+      if (msg.method === 'connect_to_context' && msg.id) {
+        server.push({ id: msg.id, result: { success: true, agent: { agent_id: 'a1', agent_name: 'Bot' } } });
+      }
+    };
+    const stores = createStores({
+      onAjentifyProxyRequest: proxy,
+      storage: null,
+      WebSocketImpl: MockWebSocket as unknown as typeof WebSocket,
+      reconnect: { maxAttempts: 0 },
+      agentSpeaksFirst: true,
+    });
+    const chat = stores.currentContext;
+
+    // eager: false → a draft, although the provider is "agent speaks first".
+    await chat.getState().startNewContext({ user_defined: { a: 1 } }, { eager: false });
+    expect(chat.getState()).toMatchObject({
+      status: 'draft',
+      isDraft: true,
+      contextId: null,
+      draftRequest: { user_defined: { a: 1 } },
+    });
+    expect(proxy).not.toHaveBeenCalled();
+    expect(server.sent).toEqual([]);
+
+    // No option → the provider's setting, as before.
+    chat.getState().clear();
+    await chat.getState().startNewContext();
+    expect(chat.getState()).toMatchObject({ status: 'connected', isDraft: false, contextId: 'ctx_new' });
+    chat.getState().disconnect();
   });
 });
 
@@ -1042,6 +1117,10 @@ describe('chatCanStartVoiceCall', () => {
   const base = { contextId: null, isDraft: false, creating: false } as const;
   it('allows a draft and an idle context, nothing else', () => {
     expect(chatCanStartVoiceCall({ ...base, status: 'draft', isDraft: true })).toBe(true);
+    // A draft has no socket, so its status does not matter: `disconnect()`
+    // (the provider's clean-up, run once after mount by React StrictMode)
+    // leaves a draft 'disconnected'.
+    expect(chatCanStartVoiceCall({ ...base, status: 'disconnected', isDraft: true })).toBe(true);
     expect(chatCanStartVoiceCall({ ...base, status: 'connected', contextId: 'c' })).toBe(true);
     // /ws down but the conversation exists: a call does not need /ws.
     expect(chatCanStartVoiceCall({ ...base, status: 'disconnected', contextId: 'c' })).toBe(true);

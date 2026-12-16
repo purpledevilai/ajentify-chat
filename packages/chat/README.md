@@ -365,7 +365,7 @@ Things to know before you enable it:
 
 During a call the user's own words can appear *after* the agent's reply to them, because each transcript is shown when it completes. The reload at hang-up puts everything in the server's order.
 
-Starting a new chat, switching to another conversation from history, or deleting the current one ends the call. So does closing the panel: `<ChatView />` hangs up when it unmounts, so a call is never running without visible controls.
+Starting a new chat, switching to another conversation from history, or deleting the current one ends the call (a new chat always does, also when nothing has been said on the call yet). So does closing the panel: `<ChatView />` hangs up when it unmounts, so a call is never running without visible controls.
 
 ### Component props
 
@@ -379,8 +379,10 @@ Starting a new chat, switching to another conversation from history, or deleting
 
 | Prop | On | Default | Meaning |
 | --- | --- | --- | --- |
-| `autoStartCall` | `ChatView`, `ChatPanel` | `false` | Start a call once the view has mounted and the chat is ready (a new chat or an idle conversation). One call per mount: hanging up or a failed call does not start another. Does nothing when voice is not enabled |
+| `autoStartCall` | `ChatView`, `ChatPanel` | `false` | Start a call once the view has mounted and the chat is ready (a new chat or an idle conversation). One call per mount: hanging up or a failed call does not start another. Does nothing when voice is not enabled. With `agentSpeaksFirst: true` the view opens straight into the call: see below |
 | `showVoiceControls` | `ChatInput` | `true` | `false` hides the call button and the call strip on that input even when voice is enabled |
+
+**`autoStartCall` with `agentSpeaksFirst: true`.** Normally a view with `agentSpeaksFirst` creates the conversation and connects the text socket on mount, so the agent can write its greeting. With `autoStartCall` (and voice enabled in a browser that can make calls) the view stages a plain new chat instead and the call creates the conversation, so the agent greets aloud and no written greeting comes first. If the call then cannot start (for example the microphone is refused), the conversation the call created is connected as text chat. Later new chats in the same view behave as `agentSpeaksFirst` says. A headless UI gets the same with `createNew(undefined, { eager: false })` followed by `start()`.
 
 New `classNames` keys on `<ChatInput />` (`classNames.input.*` on `<ChatView />`, `classNames.view.input.*` on `<ChatPanel />`): `callButton`, `callBar`, `callStatus`, `muteButton`, `endCallButton`. The CSS classes are `aj-input-call*`; the "On call" dot uses the new `--aj-success` token and the hang-up button uses `--aj-destructive`.
 
@@ -390,12 +392,20 @@ New `classNames` keys on `<ChatInput />` (`classNames.input.*` on `<ChatView />`
 import { useChat, useVoiceCall } from '@ajentify/chat';
 
 function CallControls() {
-  const { available, status, isMuted, error, start, end, toggleMute } = useVoiceCall();
+  const { enabled, supported, available, status, isMuted, error, start, end, toggleMute } =
+    useVoiceCall();
 
+  if (!enabled) return null; // voice is not turned on: no call UI at all
   if (status === 'idle') {
     return (
       <>
-        <button disabled={!available} onClick={() => void start()}>Call</button>
+        <button
+          disabled={!available}
+          title={supported ? undefined : 'Calls are not available in this browser'}
+          onClick={() => void start()}
+        >
+          Call
+        </button>
         {error ? <p role="alert">{error}</p> : null}
       </>
     );
@@ -412,7 +422,9 @@ function CallControls() {
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `available` | `boolean` | `start()` would start a call right now: voice is enabled, the browser can do it, no call is running, and the chat is a new chat or an idle conversation. `false` during a call (render in-call controls from `status`), on the server, and when voice is not enabled |
+| `enabled` | `boolean` | Voice is turned on in the provider config (`voice: { enabled: true }`). `false`: show no call UI |
+| `supported` | `boolean` | This browser can make a call (`RTCPeerConnection` and `navigator.mediaDevices`). Always `false` during server rendering and hydration, then the real answer |
+| `available` | `boolean` | `start()` would start a call right now: `enabled`, `supported`, no call is running, and the chat is a new chat or an idle conversation. With `enabled` and `supported` both `true`, `false` means "not right now" (the agent is answering a text message, or a call is already up: render in-call controls from `status`) |
 | `status` | `'idle' \| 'connecting' \| 'active' \| 'ending'` | Where the call is |
 | `isMuted` | `boolean` | Microphone muted |
 | `error` | `string \| null` | Why the last call could not start or ended by itself, as a sentence for the user. Reset by the next `start()`. Also sent to `onError` |
@@ -420,7 +432,7 @@ function CallControls() {
 | `end()` | `() => Promise<void>` | Hang up, reconnect text chat and reload the conversation. Resolves when `status` is `'idle'` |
 | `toggleMute()` | `() => void` | Mute / unmute |
 
-The hook is safe to call when voice is not enabled and during server rendering (it reports `available: false`).
+The hook is safe to call when voice is not enabled and during server rendering (it reports `available: false` and `supported: false`; `enabled` is the same on the server and in the browser). It works under React StrictMode.
 
 While a call is up:
 
@@ -430,7 +442,7 @@ While a call is up:
 - `useChat().cancel()` has nothing to cancel, and `isWaitingForResponse` stays `false` (the agent answers aloud).
 - `useChat().usage` is not updated; it is refreshed from the server when the call ends.
 
-`<ChatView />` ends the call when it unmounts. A headless UI manages that itself: call `end()` when your call controls go away. A call also ends on its own when the conversation changes (`createNew()`, `switchTo()`, `clearCurrent()`, `deleteContext()` of the current conversation, `useChat().disconnect()`) and when the provider unmounts.
+`<ChatView />` ends the call when it unmounts. A headless UI manages that itself: call `end()` when your call controls go away. A call also ends on its own when the conversation changes (`createNew()`, `switchTo()`, `clearCurrent()`, `deleteContext()` of the current conversation, `useChat().disconnect()`) and when the provider unmounts. `createNew()` is normally a no-op on a chat that is still empty; during a call it never is: it ends the call and starts a new chat.
 
 The underlying store is `useAjentifyStores().voiceCall` (`VoiceCallStore`; built by `createVoiceCallStore` inside `createStores`).
 

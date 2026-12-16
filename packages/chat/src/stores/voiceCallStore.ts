@@ -117,6 +117,12 @@ export function deriveVoiceUrl(websocketUrl?: string): string {
  * Whether a call can start on the chat as it is right now: a draft, or a
  * context with no text turn in flight. Not while the chat is connecting,
  * streaming, waiting on client-side tool responses, or already in a call.
+ *
+ * A draft counts whatever its `status` says. It has no socket, so a status
+ * other than `'draft'` carries no information about it, and one case is
+ * common: `disconnect()` leaves a draft with `status: 'disconnected'`, and
+ * in development React StrictMode runs the provider's unmount clean-up
+ * (which calls `disconnect()`) right after the first mount.
  */
 export function chatCanStartVoiceCall(
   chat: Pick<CurrentContextStore, 'status' | 'contextId' | 'isDraft' | 'creating'>
@@ -131,7 +137,7 @@ export function chatCanStartVoiceCall(
       chat.status === 'error'
     );
   }
-  return chat.isDraft && chat.status === 'draft';
+  return chat.isDraft;
 }
 
 /** Turn whatever `start()` tripped over into a sentence for the user. */
