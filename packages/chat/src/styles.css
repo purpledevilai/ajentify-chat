@@ -46,6 +46,9 @@
    * --aj-destructive). */
   --aj-warning: #d97706;
 
+  /* "On call" dot of the voice-call strip in the composer. */
+  --aj-success: #16a34a;
+
   --aj-border: #e4e4e7;
   --aj-input: #e4e4e7;
   --aj-ring: #18181b;
@@ -127,6 +130,8 @@
   --aj-destructive-foreground: #fafafa;
 
   --aj-warning: #f59e0b;
+
+  --aj-success: #22c55e;
 
   --aj-border: rgb(255 255 255 / 0.12);
   --aj-input: rgb(255 255 255 / 0.15);
@@ -231,6 +236,10 @@
 @keyframes aj-shimmer {
   0%   { background-position: 200% 0; }
   100% { background-position: -200% 0; }
+}
+@keyframes aj-call-pulse {
+  0%, 100% { opacity: 1; }
+  50%      { opacity: 0.3; }
 }
 
 .aj-spin { animation: aj-spin 1s linear infinite; }
@@ -1112,6 +1121,99 @@
   width: 0.75rem;
   height: 0.75rem;
   fill: currentColor;
+}
+
+/* Voice call (0.11). Only rendered when the provider has
+ * `voice: { enabled: true }`: a call button beside send, and during a call a
+ * strip above the textarea with the call state, mute and hang-up.
+ * `--aj-call-accent` / `--aj-call-dot-animation` are set per state on the
+ * status label and inherited by its dot. */
+.aj-input-call-start,
+.aj-input-call-mute,
+.aj-input-call-end {
+  flex-shrink: 0;
+  height: 2rem;
+  width: 2rem;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background-color: transparent;
+  color: var(--aj-foreground);
+  cursor: pointer;
+  transition: background-color 120ms, color 120ms, opacity 120ms;
+}
+.aj-input-call-start { align-self: flex-end; }
+.aj-input-call-start:hover:not(:disabled),
+.aj-input-call-mute:hover:not(:disabled) {
+  background-color: var(--aj-surface-hover);
+}
+.aj-input-call-start:disabled,
+.aj-input-call-mute:disabled,
+.aj-input-call-end:disabled {
+  opacity: 0.4;
+  cursor: default;
+  pointer-events: none;
+}
+.aj-input-call-start svg,
+.aj-input-call-mute svg,
+.aj-input-call-end svg {
+  width: 1rem;
+  height: 1rem;
+}
+.aj-input--in-call { flex-wrap: wrap; }
+.aj-input-call {
+  flex: 0 0 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--aj-border);
+  cursor: default;
+}
+.aj-input-call-status {
+  --aj-call-accent: var(--aj-muted-foreground);
+  --aj-call-dot-animation: aj-call-pulse 1.2s ease-in-out infinite;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+  color: var(--aj-muted-foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.aj-input-call-status--active {
+  --aj-call-accent: var(--aj-success);
+  --aj-call-dot-animation: none;
+  color: var(--aj-foreground);
+}
+.aj-input-call-dot {
+  flex-shrink: 0;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 9999px;
+  background-color: var(--aj-call-accent);
+  animation: var(--aj-call-dot-animation);
+}
+/* `button.` on the next two: their background / colour must outrank the
+ * scoped button reset above (`.aj-panel-chat button { background: none;
+ * color: inherit }`), which a single class does not. */
+button.aj-input-call-mute--muted {
+  background-color: var(--aj-surface-active);
+  /* Pulled towards the text colour so it stays readable on both themes. */
+  color: color-mix(in oklab, var(--aj-destructive) 70%, var(--aj-foreground));
+}
+button.aj-input-call-end {
+  background-color: var(--aj-destructive);
+  color: var(--aj-destructive-foreground);
+}
+.aj-input-call-end:hover:not(:disabled) {
+  background-color: color-mix(in oklab, var(--aj-destructive) 85%, transparent);
 }
 
 /* ============================================================

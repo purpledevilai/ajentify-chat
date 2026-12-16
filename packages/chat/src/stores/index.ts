@@ -17,4 +17,9 @@ export {
   type PageActionHandler,
 } from './clientSideToolsStore';
 export { createPanelStore, type PanelStore } from './panelStore';
+export {
+  createVoiceCallStore,
+  type VoiceCallStore,
+  type VoiceCallStoreOptions,
+} from './voiceCallStore';
 export type { AjentifyStores } from './types';

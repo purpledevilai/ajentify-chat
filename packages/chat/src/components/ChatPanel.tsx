@@ -99,6 +99,11 @@ function useMediaQuery(query: string): boolean {
  * button anywhere in the tree can call `useChatPanel().toggle()` to open it.
  * Pass `open` / `onOpenChange` to override and run it as a controlled
  * component instead.
+ *
+ * Every `<ChatView />` prop is accepted and passed through, including
+ * `autoStartCall` (0.11). The panel only mounts its `<ChatView />` while it
+ * is open, so closing the panel hangs up a voice call, and `autoStartCall`
+ * starts one each time the panel is opened.
  */
 export function ChatPanel({
   open: controlledOpen,

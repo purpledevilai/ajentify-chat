@@ -4,7 +4,8 @@ import { useCallback } from 'react';
 import { useStore } from 'zustand';
 import type { CreateContextRequest, HistoryContext } from '../types';
 import { useAjentifyStores } from './useAjentify';
-import { contextUsageFromContext } from '../lib/contextUsage';
+import { openContextFromServer } from '../stores/openContext';
+import { voiceCallStoreOf } from '../stores/voiceCallStore';
 
 export interface UseContextHistoryResult {
   history: HistoryContext[];
@@ -97,16 +98,9 @@ export function useContextHistory(): UseContextHistoryResult {
         draftRequest: null,
       });
 
-      const ctx = await stores.contexts.getState().loadContext(contextId);
-      stores.contexts
-        .getState()
-        .setCurrentContext(contextId, null, ctx.client_id ?? null);
-      const hydrated = ctx.messages ?? [];
-      await stores.currentContext.getState().connect(contextId, undefined);
-      stores.currentContext.getState().hydrateMessages(hydrated);
-      // Seed usage from the REST context (after hydrateMessages, which
-      // resets it). The next on_context_usage frame replaces it.
-      stores.currentContext.setState({ usage: contextUsageFromContext(ctx) });
+      // Load, connect, hydrate and seed usage (shared with the end of a
+      // voice call, which reopens its context the same way).
+      await openContextFromServer(stores, contextId);
     },
     [stores]
   );
@@ -131,6 +125,12 @@ export function useContextHistory(): UseContextHistoryResult {
   const deleteContext = useCallback(
     async (contextId: string) => {
       const wasCurrent = stores.contexts.getState().contextId === contextId;
+      // A voice call on the conversation being deleted ends first, so the
+      // server is not asked to delete a context with a live call on it (and
+      // a failed delete leaves the chat in text mode, not without a call).
+      if (stores.currentContext.getState().contextId === contextId) {
+        await voiceCallStoreOf(stores).getState().end();
+      }
       await stores.contexts.getState().deleteContext(contextId);
       // Tear down the live WebSocket if the deleted context was the active
       // one. The contexts store has already cleared the persisted current

@@ -5,6 +5,8 @@ import {
   type Agent,
   type AgentEvent,
   type ChatMessage,
+  type ClientSideToolCall,
+  type ClientSideToolResponse,
   type ConnectionStatus,
   type ContextUsage,
   type CreateContextRequest,
@@ -20,6 +22,7 @@ import {
   TokenStreamingClient,
   DEFAULT_TOKEN_STREAMING_URL,
   type TokenStreamingClientOptions,
+  type TokenStreamingEvents,
 } from '../ws/TokenStreamingClient';
 import type { ContextsStore } from './contextsStore';
 import type { ClientSideToolsStore } from './clientSideToolsStore';
@@ -55,6 +58,73 @@ export interface CurrentContextStoreOptions {
    */
   agentSpeaksFirst?: boolean;
 }
+
+/**
+ * @internal What the `voiceCall` store hands the chat for the duration of one
+ * voice call (set-up included). While a session is registered, the chat
+ * routes `sendMessage()` and client-side tool responses to it instead of the
+ * `/ws` socket. Not part of the public API.
+ */
+export interface CallSession {
+  /**
+   * Send text the user typed during the call (`add_message` on the voice
+   * socket). Must reject when the call is not connected.
+   */
+  sendText: (text: string) => Promise<void>;
+  /** Answer an `on_client_side_tool_calls` round over the voice socket. */
+  sendClientSideToolResponses: (
+    responses: ClientSideToolResponse[]
+  ) => Promise<void>;
+  /**
+   * A chat action is taking the context away (new chat, `connect()`,
+   * `disconnect()`, `clear()`). Called synchronously, before the action
+   * changes anything, with the session already deregistered: the call must
+   * tear itself down and must not touch the chat.
+   */
+  onInterrupted: () => void;
+}
+
+/**
+ * @internal The chat-side handle of one voice call, returned by
+ * `_beginCall()`. Every method is a no-op (or rejects) once the session it
+ * was created for is no longer the registered one. Not part of the public
+ * API.
+ */
+export interface CallHandle {
+  /**
+   * Make sure the chat has a real context and return its id. A draft is
+   * materialized with the same `create_context` request the first
+   * `sendMessage()` would use, but no message is sent and no `/ws` socket is
+   * opened (`status` becomes `'connecting'`). Rejects and leaves the draft
+   * as it was when creation fails.
+   */
+  materializeDraft: () => Promise<string>;
+  /**
+   * Close the `/ws` socket (no auto-reconnect) and set `status: 'in_call'`.
+   * The message list, the context id and the tool-call de-duplication set
+   * are kept.
+   */
+  enter: () => void;
+  /** Deregister the session. The caller then puts the chat back in text mode. */
+  finish: () => void;
+  /** A completed spoken turn (`on_user_transcript` / `on_agent_transcript`). */
+  appendTranscript: (sender: 'human' | 'ai', text: string) => void;
+  toolCall: (params: {
+    tool_call_id: string;
+    tool_name: string;
+    tool_input?: Record<string, unknown>;
+  }) => void;
+  toolResponse: (params: { tool_call_id: string; tool_output?: string }) => void;
+  /** Dispatch a client-side tool round and answer it through the session. */
+  clientSideToolCalls: (toolCalls: ClientSideToolCall[]) => Promise<void>;
+  subagentEvent: (params: SubagentEventParams) => void;
+  subagentComplete: (params: SubagentCompleteParams) => void;
+}
+
+type SubagentEventParams = Parameters<TokenStreamingEvents['on_subagent_event']>[0];
+type SubagentCompleteParams = Parameters<
+  TokenStreamingEvents['on_subagent_complete']
+>[0];
 
 export interface CurrentContextStore {
   contextId: string | null;
@@ -171,6 +241,14 @@ export interface CurrentContextStore {
 
   /** Wipe everything (used by "new chat"). */
   clear: () => void;
+
+  /**
+   * @internal Seam for the `voiceCall` store (0.11): registers a voice call
+   * on this chat and returns the handle the call drives it through. A call
+   * that is still registered is interrupted first. Use `useVoiceCall()` /
+   * `stores.voiceCall` instead; this may change in any release.
+   */
+  _beginCall: (session: CallSession) => CallHandle;
 }
 
 function filteredMessagesToChatMessages(
@@ -250,6 +328,244 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
     );
   }
 
+  // The voice call registered on this chat, if any (see `_beginCall`).
+  let callSession: CallSession | null = null;
+
+  /**
+   * A chat action is taking the context away from a running voice call:
+   * deregister it and tell it to tear down. No-op when there is no call.
+   */
+  function interruptCall(): void {
+    const session = callSession;
+    if (!session) return;
+    callSession = null;
+    try {
+      session.onInterrupted();
+    } catch {
+      // A failing call teardown must never break a chat action.
+    }
+  }
+
+  // ---- Frame handlers shared by the `/ws` client and a voice call ----
+  // (`store` is assigned below; these only run after that.)
+
+  function applyToolCall(params: {
+    tool_call_id: string;
+    tool_name: string;
+    tool_input?: Record<string, unknown>;
+  }): void {
+    if (seenToolCallIds.has(params.tool_call_id)) return;
+    seenToolCallIds.add(params.tool_call_id);
+    store.setState({
+      messages: [
+        ...store.getState().messages,
+        {
+          kind: 'tool_call',
+          localId: uid('msg'),
+          toolCallId: params.tool_call_id,
+          toolName: params.tool_name,
+          toolInput: params.tool_input ?? {},
+          clientSide: false,
+          createdAt: Date.now(),
+        },
+      ],
+    });
+  }
+
+  function applyToolResponse(params: {
+    tool_call_id: string;
+    tool_output?: string;
+  }): void {
+    // Merge the response onto the matching tool_call so it becomes one
+    // expandable item (rather than a separate, hidden tool_response).
+    store.setState({
+      messages: store.getState().messages.map((m) =>
+        m.kind === 'tool_call' && m.toolCallId === params.tool_call_id
+          ? { ...m, toolOutput: params.tool_output ?? '' }
+          : m
+      ),
+    });
+  }
+
+  /**
+   * Show a client-side tool round, dispatch it through the `clientSideTools`
+   * store and send the responses back with `via.respond`.
+   *
+   * On `/ws` the round drives `status` (`'awaiting_tool_responses'`, or
+   * `'error'` when the dispatch fails). In a voice call (`via.inCall`) the
+   * status stays `'in_call'`, and nothing is sent or reported once the call
+   * the round arrived on is over (`via.isCurrent`).
+   */
+  async function runClientSideToolCalls(
+    toolCalls: ClientSideToolCall[],
+    via: {
+      respond: (responses: ClientSideToolResponse[]) => Promise<void>;
+      inCall: boolean;
+      isCurrent: () => boolean;
+    }
+  ): Promise<void> {
+    const { setState: set, getState: get } = store;
+    // Surface the tool calls as messages so dev UIs can show them.
+    const callMsgs = toolCalls
+      .filter((tc) => !seenToolCallIds.has(tc.tool_call_id))
+      .map((tc) => {
+        seenToolCallIds.add(tc.tool_call_id);
+        return {
+          kind: 'tool_call' as const,
+          localId: uid('msg'),
+          toolCallId: tc.tool_call_id,
+          toolName: tc.tool_name,
+          toolInput: tc.tool_input ?? {},
+          clientSide: true,
+          createdAt: Date.now(),
+        };
+      });
+    if (callMsgs.length > 0) {
+      set({ messages: [...get().messages, ...callMsgs] });
+    }
+    if (!via.inCall) set({ status: 'awaiting_tool_responses' });
+
+    try {
+      const responses = await options.clientSideToolsStore
+        .getState()
+        .handleToolCalls(toolCalls);
+      if (!via.isCurrent()) return;
+      // Merge each response onto its matching tool_call so the row becomes
+      // a single expandable item (consistent with server-side tools).
+      const outputById = new Map(
+        responses.map((r) => [r.tool_call_id, r.response])
+      );
+      set({
+        messages: get().messages.map((m) =>
+          m.kind === 'tool_call' && outputById.has(m.toolCallId)
+            ? { ...m, toolOutput: outputById.get(m.toolCallId) ?? '' }
+            : m
+        ),
+      });
+      // Fire-and-forget: don't touch `status` here. The continuation's
+      // on_message_start / on_token / on_stop_token / on_turn_complete
+      // (or the next round's on_client_side_tool_calls) drive it.
+      await via.respond(responses);
+    } catch (err) {
+      if (!via.isCurrent()) return;
+      const e =
+        err instanceof AjentifyError
+          ? err
+          : new AjentifyError('Client-side tool dispatch failed', 'tool', err);
+      set(
+        via.inCall
+          ? { error: e.message }
+          : { status: 'error', error: e.message }
+      );
+      emitError(e);
+    }
+  }
+
+  // Progress of a sub-agent the agent is awaiting, keyed by the parent's
+  // send_context_message tool call id.
+  function applySubagentEvent({
+    parent_tool_call_id,
+    child_context_id,
+    event,
+  }: SubagentEventParams): void {
+    const { setState: set, getState: get } = store;
+    if (!parent_tool_call_id || !event) return;
+    const runs = get().subagentRuns;
+    const prev: SubagentRun = runs[parent_tool_call_id] ?? {
+      parentToolCallId: parent_tool_call_id,
+      childContextId: child_context_id,
+      status: 'running',
+      toolCalls: [],
+    };
+    let toolCalls = prev.toolCalls;
+    let errorMessage = prev.errorMessage;
+    if (event.type === 'tool_call') {
+      const exists = toolCalls.some((t) => t.toolCallId === event.tool_call_id);
+      if (!exists) {
+        toolCalls = [
+          ...toolCalls,
+          {
+            toolCallId: event.tool_call_id,
+            toolName: event.tool_name,
+            toolInput: event.tool_input ?? {},
+            state: 'running',
+          },
+        ];
+      }
+    } else if (event.type === 'tool_response') {
+      const exists = toolCalls.some((t) => t.toolCallId === event.tool_call_id);
+      toolCalls = exists
+        ? toolCalls.map((t) =>
+            t.toolCallId === event.tool_call_id
+              ? { ...t, state: 'complete', toolOutput: event.tool_output ?? '' }
+              : t
+          )
+        : [
+            ...toolCalls,
+            {
+              toolCallId: event.tool_call_id,
+              toolName: event.tool_name,
+              toolOutput: event.tool_output ?? '',
+              state: 'complete',
+            },
+          ];
+    } else if (event.type === 'error') {
+      errorMessage = event.message;
+    }
+    set({
+      subagentRuns: {
+        ...runs,
+        [parent_tool_call_id]: {
+          ...prev,
+          childContextId: child_context_id || prev.childContextId,
+          // A terminal status set by on_subagent_complete is never
+          // downgraded by a late event; an error event is sticky.
+          status:
+            prev.status !== 'running'
+              ? prev.status
+              : event.type === 'error'
+                ? 'error'
+                : 'running',
+          latestEvent: event,
+          toolCalls,
+          errorMessage,
+        },
+      },
+    });
+  }
+
+  function applySubagentComplete({
+    parent_tool_call_id,
+    child_context_id,
+    status,
+  }: SubagentCompleteParams): void {
+    const { setState: set, getState: get } = store;
+    if (!parent_tool_call_id) return;
+    const runs = get().subagentRuns;
+    const prev: SubagentRun = runs[parent_tool_call_id] ?? {
+      parentToolCallId: parent_tool_call_id,
+      childContextId: child_context_id,
+      status: 'running',
+      toolCalls: [],
+    };
+    const terminal: SubagentRun['status'] =
+      status === 'error' || status === 'cancelled' ? status : 'complete';
+    set({
+      subagentRuns: {
+        ...runs,
+        [parent_tool_call_id]: {
+          ...prev,
+          childContextId: child_context_id || prev.childContextId,
+          status: terminal,
+          // Anything still marked running is over now.
+          toolCalls: prev.toolCalls.map((t) =>
+            t.state === 'running' ? { ...t, state: 'complete' } : t
+          ),
+        },
+      },
+    });
+  }
+
   const store = createStore<CurrentContextStore>((set, get) => ({
     contextId: null,
     agent: null,
@@ -283,6 +599,9 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
         s.messages.length === 0 &&
         !s.pendingResponse;
       if (inFreshDraft || inFreshConnected || s.creating) return;
+
+      // Leaving the current context: a voice call on it ends first.
+      interruptCall();
 
       // Tear down any prior WebSocket cleanly.
       if (wsClient) {
@@ -353,6 +672,10 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
     },
 
     async connect(contextId, hydratedMessages) {
+      // A voice call still registered here is being overridden by a text
+      // connection (the voiceCall store deregisters before it reconnects).
+      interruptCall();
+
       // Tear down any prior client cleanly.
       if (wsClient) {
         try {
@@ -377,7 +700,6 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
       });
 
       const contextsStore = options.contextsStore;
-      const csts = options.clientSideToolsStore;
 
       const client = new TokenStreamingClient({
         url: wsUrl,
@@ -593,99 +915,14 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
 
       // Progress of a sub-agent the agent is awaiting, keyed by the parent's
       // send_context_message tool call id.
-      client.on('on_subagent_event', ({ parent_tool_call_id, child_context_id, event }) => {
+      client.on('on_subagent_event', (params) => {
         if (isStale()) return;
-        if (!parent_tool_call_id || !event) return;
-        const runs = get().subagentRuns;
-        const prev: SubagentRun = runs[parent_tool_call_id] ?? {
-          parentToolCallId: parent_tool_call_id,
-          childContextId: child_context_id,
-          status: 'running',
-          toolCalls: [],
-        };
-        let toolCalls = prev.toolCalls;
-        let errorMessage = prev.errorMessage;
-        if (event.type === 'tool_call') {
-          const exists = toolCalls.some((t) => t.toolCallId === event.tool_call_id);
-          if (!exists) {
-            toolCalls = [
-              ...toolCalls,
-              {
-                toolCallId: event.tool_call_id,
-                toolName: event.tool_name,
-                toolInput: event.tool_input ?? {},
-                state: 'running',
-              },
-            ];
-          }
-        } else if (event.type === 'tool_response') {
-          const exists = toolCalls.some((t) => t.toolCallId === event.tool_call_id);
-          toolCalls = exists
-            ? toolCalls.map((t) =>
-                t.toolCallId === event.tool_call_id
-                  ? { ...t, state: 'complete', toolOutput: event.tool_output ?? '' }
-                  : t
-              )
-            : [
-                ...toolCalls,
-                {
-                  toolCallId: event.tool_call_id,
-                  toolName: event.tool_name,
-                  toolOutput: event.tool_output ?? '',
-                  state: 'complete',
-                },
-              ];
-        } else if (event.type === 'error') {
-          errorMessage = event.message;
-        }
-        set({
-          subagentRuns: {
-            ...runs,
-            [parent_tool_call_id]: {
-              ...prev,
-              childContextId: child_context_id || prev.childContextId,
-              // A terminal status set by on_subagent_complete is never
-              // downgraded by a late event; an error event is sticky.
-              status:
-                prev.status !== 'running'
-                  ? prev.status
-                  : event.type === 'error'
-                    ? 'error'
-                    : 'running',
-              latestEvent: event,
-              toolCalls,
-              errorMessage,
-            },
-          },
-        });
+        applySubagentEvent(params);
       });
 
-      client.on('on_subagent_complete', ({ parent_tool_call_id, child_context_id, status }) => {
+      client.on('on_subagent_complete', (params) => {
         if (isStale()) return;
-        if (!parent_tool_call_id) return;
-        const runs = get().subagentRuns;
-        const prev: SubagentRun = runs[parent_tool_call_id] ?? {
-          parentToolCallId: parent_tool_call_id,
-          childContextId: child_context_id,
-          status: 'running',
-          toolCalls: [],
-        };
-        const terminal: SubagentRun['status'] =
-          status === 'error' || status === 'cancelled' ? status : 'complete';
-        set({
-          subagentRuns: {
-            ...runs,
-            [parent_tool_call_id]: {
-              ...prev,
-              childContextId: child_context_id || prev.childContextId,
-              status: terminal,
-              // Anything still marked running is over now.
-              toolCalls: prev.toolCalls.map((t) =>
-                t.state === 'running' ? { ...t, state: 'complete' } : t
-              ),
-            },
-          },
-        });
+        applySubagentComplete(params);
       });
 
       // Context-window fill + cost, sent once per turn in which the model
@@ -714,85 +951,21 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
 
       client.on('on_tool_call', (params) => {
         if (isStale()) return;
-        if (seenToolCallIds.has(params.tool_call_id)) return;
-        seenToolCallIds.add(params.tool_call_id);
-        set({
-          messages: [
-            ...get().messages,
-            {
-              kind: 'tool_call',
-              localId: uid('msg'),
-              toolCallId: params.tool_call_id,
-              toolName: params.tool_name,
-              toolInput: params.tool_input ?? {},
-              clientSide: false,
-              createdAt: Date.now(),
-            },
-          ],
-        });
+        applyToolCall(params);
       });
 
       client.on('on_tool_response', (params) => {
         if (isStale()) return;
-        // Merge the response onto the matching tool_call so it becomes one
-        // expandable item (rather than a separate, hidden tool_response).
-        set({
-          messages: get().messages.map((m) =>
-            m.kind === 'tool_call' && m.toolCallId === params.tool_call_id
-              ? { ...m, toolOutput: params.tool_output ?? '' }
-              : m
-          ),
-        });
+        applyToolResponse(params);
       });
 
       client.on('on_client_side_tool_calls', async ({ tool_calls }) => {
         if (isStale()) return;
-        // Surface the tool calls as messages so dev UIs can show them.
-        const callMsgs = tool_calls
-          .filter((tc) => !seenToolCallIds.has(tc.tool_call_id))
-          .map((tc) => {
-            seenToolCallIds.add(tc.tool_call_id);
-            return {
-              kind: 'tool_call' as const,
-              localId: uid('msg'),
-              toolCallId: tc.tool_call_id,
-              toolName: tc.tool_name,
-              toolInput: tc.tool_input ?? {},
-              clientSide: true,
-              createdAt: Date.now(),
-            };
-          });
-        if (callMsgs.length > 0) {
-          set({ messages: [...get().messages, ...callMsgs] });
-        }
-        set({ status: 'awaiting_tool_responses' });
-
-        try {
-          const responses = await csts.getState().handleToolCalls(tool_calls);
-          // Merge each response onto its matching tool_call so the row becomes
-          // a single expandable item (consistent with server-side tools).
-          const outputById = new Map(
-            responses.map((r) => [r.tool_call_id, r.response])
-          );
-          set({
-            messages: get().messages.map((m) =>
-              m.kind === 'tool_call' && outputById.has(m.toolCallId)
-                ? { ...m, toolOutput: outputById.get(m.toolCallId) ?? '' }
-                : m
-            ),
-          });
-          // Fire-and-forget: don't touch `status` here. The continuation's
-          // on_message_start / on_token / on_stop_token / on_turn_complete
-          // (or the next round's on_client_side_tool_calls) drive it.
-          await client.sendClientSideToolResponses(responses);
-        } catch (err) {
-          const e =
-            err instanceof AjentifyError
-              ? err
-              : new AjentifyError('Client-side tool dispatch failed', 'tool', err);
-          set({ status: 'error', error: e.message });
-          emitError(e);
-        }
+        await runClientSideToolCalls(tool_calls, {
+          respond: (responses) => client.sendClientSideToolResponses(responses),
+          inCall: false,
+          isCurrent: () => true,
+        });
       });
 
       client.on('on_events', ({ events, response_id }) => {
@@ -833,6 +1006,31 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
         content: trimmed,
         createdAt: Date.now(),
       };
+
+      // Voice call: the `/ws` socket is closed, so typed text goes out on
+      // the voice socket (`add_message` there has no echo; we show the text
+      // ourselves) and the agent answers aloud. The bubble is only added
+      // once the frame is out, so a message the call could not take (still
+      // connecting, already over) never looks sent. `status` is untouched.
+      if (callSession) {
+        try {
+          await callSession.sendText(trimmed);
+        } catch (err) {
+          const e =
+            err instanceof AjentifyError
+              ? err
+              : new AjentifyError(
+                  'Could not send the message on the voice call',
+                  'transport',
+                  err
+                );
+          set({ error: e.message });
+          emitError(e);
+          throw e;
+        }
+        set({ messages: [...get().messages, human], error: null });
+        return;
+      }
 
       // Draft path: this is the user's first send on a brand new chat.
       // Materialize the draft transparently — push the human message,
@@ -945,6 +1143,12 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
 
     clearError() {
       if (get().error === null) return;
+      // In a voice call there is deliberately no `/ws` socket: dismissing an
+      // error must not turn `'in_call'` into `'disconnected'`.
+      if (get().status === 'in_call') {
+        set({ error: null });
+        return;
+      }
       const nextStatus = get().contextId
         ? (wsClient?.isOpen ? 'connected' : 'disconnected')
         : (get().isDraft ? 'draft' : 'idle');
@@ -952,6 +1156,7 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
     },
 
     disconnect() {
+      interruptCall();
       if (wsClient) {
         try {
           wsClient.disconnect();
@@ -964,6 +1169,7 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
     },
 
     clear() {
+      interruptCall();
       if (wsClient) {
         try {
           wsClient.disconnect();
@@ -988,6 +1194,134 @@ export function createCurrentContextStore(options: CurrentContextStoreOptions) {
         isDraft: false,
         draftRequest: null,
       });
+    },
+
+    _beginCall(session) {
+      // One call at a time: a session that is still registered is told to stop.
+      interruptCall();
+      callSession = session;
+      const live = () => callSession === session;
+
+      return {
+        async materializeDraft() {
+          const existing = get().contextId;
+          if (existing) return existing;
+          if (!live() || !get().isDraft) {
+            throw new AjentifyError(
+              'There is no chat to start a voice call on',
+              'config'
+            );
+          }
+          const stagedRequest = get().draftRequest ?? undefined;
+          set({ creating: true, error: null });
+          let created;
+          try {
+            created = await options.contextsStore
+              .getState()
+              .createContext(stagedRequest);
+          } finally {
+            // Whatever happened, this draft is no longer "creating" (unless
+            // the chat moved on and something else owns the flag now).
+            if (get().isDraft && !get().contextId) set({ creating: false });
+          }
+          if (!live()) {
+            // The chat moved on while the request was in flight; the context
+            // that was just created is left unused.
+            throw new AjentifyError(
+              'The chat changed while the voice call was starting',
+              'transport'
+            );
+          }
+          set({
+            contextId: created.context_id,
+            // No socket yet: the caller either enters the call or connects.
+            status: 'connecting',
+            error: null,
+            pendingResponse: null,
+            creating: false,
+            isDraft: false,
+            draftRequest: null,
+            // create_context occasionally returns server-side messages
+            // (prompt-args setups, etc.).
+            ...(created.messages?.length
+              ? { messages: filteredMessagesToChatMessages(created.messages) }
+              : {}),
+            // Seed usage from the REST context, as the first send would.
+            usage: contextUsageFromContext(created),
+          });
+          return created.context_id;
+        },
+
+        enter() {
+          if (!live()) return;
+          // `disconnect()` stops the client for good (it clears the pending
+          // reconnect timer and never schedules another), and dropping the
+          // reference makes every listener registered in `connect()` stale,
+          // so its late 'disconnected' status cannot overwrite 'in_call'.
+          if (wsClient) {
+            try {
+              wsClient.disconnect();
+            } catch {
+              // ignore
+            }
+            wsClient = null;
+          }
+          set({
+            status: 'in_call',
+            error: null,
+            pendingResponse: null,
+            cancelling: false,
+            creating: false,
+          });
+        },
+
+        finish() {
+          if (live()) callSession = null;
+        },
+
+        appendTranscript(sender, text) {
+          if (!live()) return;
+          const content = (text ?? '').trim();
+          if (!content) return;
+          set({
+            messages: [
+              ...get().messages,
+              {
+                kind: 'text',
+                localId: uid('msg'),
+                sender,
+                content,
+                createdAt: Date.now(),
+              },
+            ],
+          });
+        },
+
+        toolCall(params) {
+          if (live()) applyToolCall(params);
+        },
+
+        toolResponse(params) {
+          if (live()) applyToolResponse(params);
+        },
+
+        async clientSideToolCalls(toolCalls) {
+          if (!live()) return;
+          await runClientSideToolCalls(toolCalls, {
+            respond: (responses) => session.sendClientSideToolResponses(responses),
+            inCall: true,
+            isCurrent: live,
+          });
+        },
+
+        subagentEvent(params) {
+          if (live()) applySubagentEvent(params);
+        },
+
+        subagentComplete(params) {
+          if (live()) applySubagentComplete(params);
+        },
+      };
     },
   }));
 

@@ -11,8 +11,12 @@ import {
   type OnToolCallCallback,
 } from './clientSideToolsStore';
 import { createPanelStore } from './panelStore';
+import {
+  createVoiceCallStore,
+  type VoiceCallStoreOptions,
+} from './voiceCallStore';
 import type { AjentifyStores } from './types';
-import type { AjentifyProxyHandler } from '../types';
+import type { AjentifyProxyHandler, AjentifyVoiceConfig } from '../types';
 
 export type { OnToolCallCallback };
 
@@ -37,12 +41,21 @@ export interface CreateStoresOptions {
   onToolCall?: OnToolCallCallback;
   /** Initial open/closed state for the panel store. Defaults to false. */
   panelDefaultOpen?: boolean;
+  /**
+   * Voice calls (0.11). Off unless `enabled` is `true`. `url` defaults to
+   * `websocketUrl` without its trailing `/ws`. `createRealtimeStore` and
+   * `isSupported` replace the realtime client and the browser capability
+   * check (tests).
+   */
+  voice?: AjentifyVoiceConfig &
+    Pick<VoiceCallStoreOptions, 'createRealtimeStore' | 'isSupported'>;
 }
 
 /**
- * Build the four stores for a single Provider instance. The stores
+ * Build the five stores for a single Provider instance. The stores
  * reference each other internally (current → contexts for tokens, current →
- * clientSideTools for tool dispatch).
+ * clientSideTools for tool dispatch, voiceCall → current for the message
+ * list and → contexts for tokens).
  */
 export function createStores(options: CreateStoresOptions): AjentifyStores {
   const contexts = createContextsStore({
@@ -65,5 +78,15 @@ export function createStores(options: CreateStoresOptions): AjentifyStores {
     agentSpeaksFirst: options.agentSpeaksFirst,
   });
   const panel = createPanelStore(options.panelDefaultOpen);
-  return { currentContext, contexts, clientSideTools, panel };
+  const voiceCall = createVoiceCallStore({
+    enabled: options.voice?.enabled,
+    url: options.voice?.url,
+    websocketUrl: options.websocketUrl,
+    currentContextStore: currentContext,
+    contextsStore: contexts,
+    onError: options.onError,
+    createRealtimeStore: options.voice?.createRealtimeStore,
+    isSupported: options.voice?.isSupported,
+  });
+  return { currentContext, contexts, clientSideTools, panel, voiceCall };
 }

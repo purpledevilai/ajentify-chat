@@ -10,6 +10,7 @@ import type {
   StopInvocationResult,
   SubagentRun,
 } from '../types';
+import { voiceCallStoreOf } from '../stores/voiceCallStore';
 import { useAjentifyStores } from './useAjentify';
 
 export interface UseChatResult {
@@ -66,9 +67,17 @@ export interface UseChatResult {
   canCancel: boolean;
   /** True between `cancel()` and the server's terminal `on_cancelled`. */
   isCancelling: boolean;
-  /** Send a human message. Materializes a draft if needed before sending. */
+  /**
+   * Send a human message. Materializes a draft if needed before sending.
+   * During a voice call (`status === 'in_call'`) the text goes to the agent
+   * on the call (`add_message` on the voice socket) and the agent answers
+   * aloud; it rejects while the call is still connecting.
+   */
   send: (text: string) => Promise<void>;
-  /** Stop the turn currently generating (`stop_invocation`). */
+  /**
+   * Stop the turn currently generating (`stop_invocation`). There is nothing
+   * to stop during a voice call: it resolves `{ success: false, cancelled: false }`.
+   */
   cancel: () => Promise<StopInvocationResult>;
   /** Dismiss the current error and restore the chat to a usable state. */
   clearError: () => void;
@@ -94,6 +103,7 @@ export function useChat(): UseChatResult {
   const subagentRuns = useStore(stores.currentContext, (s) => s.subagentRuns);
   const usage = useStore(stores.currentContext, (s) => s.usage);
   const isCancelling = useStore(stores.currentContext, (s) => s.cancelling);
+  const callStatus = useStore(voiceCallStoreOf(stores), (s) => s.status);
 
   const send = useCallback(
     (text: string) => stores.currentContext.getState().sendMessage(text),
@@ -120,7 +130,10 @@ export function useChat(): UseChatResult {
   const lastMessage = messages[messages.length - 1];
   const lastIsHuman =
     lastMessage?.kind === 'text' && lastMessage.sender === 'human';
+  // Never during a voice call (start, call, hang-up): the agent answers
+  // aloud, and the `/ws` reconnect at hang-up is not a pending reply.
   const isWaitingForResponse =
+    callStatus === 'idle' &&
     !pendingResponse &&
     (status === 'streaming' ||
       status === 'awaiting_tool_responses' ||
