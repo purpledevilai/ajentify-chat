@@ -277,6 +277,15 @@ export type ConnectionStatus =
   | 'connected'
   | 'streaming'
   | 'awaiting_tool_responses'
+  /**
+   * A voice call is running on the current context (0.11). The `/ws` socket
+   * is closed for the duration of the call and the voice socket feeds the
+   * same message list; `sendMessage()` goes out on the voice socket. Set by
+   * the `voiceCall` store; ends in `'connecting'` → `'connected'` when the
+   * call is over and `/ws` is back. Never seen unless the host turns voice
+   * on (`voice: { enabled: true }`).
+   */
+  | 'in_call'
   | 'error'
   | 'disconnected';
 
@@ -286,6 +295,28 @@ export interface StopInvocationResult {
   /** `false` when no turn was running (nothing to stop). */
   cancelled: boolean;
 }
+
+// ---------- Voice calls (0.11) ----------
+
+/**
+ * `AjentifyConfig.voice`. Voice calls are **off** unless `enabled` is exactly
+ * `true`: nothing is rendered and nothing is connected for a host that does
+ * not ask for it.
+ */
+export interface AjentifyVoiceConfig {
+  /** Turn the call button and `useVoiceCall()` on. Defaults to `false`. */
+  enabled?: boolean;
+  /**
+   * Connect base URL for the voice socket, e.g. `wss://connect.ajentify.com`
+   * (the SDK appends `/ws-realtime`). When omitted it is derived from
+   * `websocketUrl` by removing the trailing `/ws`, or the SDK's default host
+   * when `websocketUrl` is not set either.
+   */
+  url?: string;
+}
+
+/** Lifecycle of a voice call (`voiceCall.status` / `useVoiceCall().status`). */
+export type VoiceCallStatus = 'idle' | 'connecting' | 'active' | 'ending';
 
 // ---------- Context usage (0.10) ----------
 

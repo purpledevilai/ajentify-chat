@@ -5,6 +5,8 @@ import { AlertCircle, Loader2, X } from 'lucide-react';
 import { useChat } from '../hooks/useChat';
 import { useAjentifyStores } from '../hooks/useAjentify';
 import { useContextHistory } from '../hooks/useContextHistory';
+import { useVoiceCall } from '../hooks/useVoiceCall';
+import { voiceCallStoreOf } from '../stores/voiceCallStore';
 import { cn } from '../lib/utils';
 import { ChatHeader, type ChatHeaderClassNames } from './ChatHeader';
 import { ChatMessages, type ChatMessagesClassNames } from './ChatMessages';
@@ -91,6 +93,20 @@ export interface ChatViewProps {
    * The row only appears once there is data (`useChat().usage`).
    */
   usage?: boolean | { percentage?: boolean; cost?: boolean };
+  /**
+   * Start a voice call as soon as the view has mounted and the chat is
+   * ready (a new chat or an idle conversation), e.g. for a "Call" button
+   * that opens the chat. At most one call is started per mount: hanging up,
+   * or a call that fails, does not start another. Does nothing unless the
+   * provider has `voice: { enabled: true }`. Defaults to `false`.
+   *
+   * With `agentSpeaksFirst: true` on the provider, the new chat this view
+   * makes on mount is then a plain draft: the context is created by the
+   * call and the agent greets aloud, instead of the view first connecting
+   * the text socket for a written greeting. (When voice is not enabled or
+   * the browser cannot make calls, the written greeting happens as usual.)
+   */
+  autoStartCall?: boolean;
 }
 
 /**
@@ -109,6 +125,11 @@ export interface ChatViewProps {
  * If the eager call fails, the view falls back to the `emptyState` slot
  * (default: a "Couldn't start a new chat — Try again" affordance) and does
  * not auto-retry.
+ *
+ * Voice calls (only with `voice: { enabled: true }` on the provider): the
+ * composer carries the call controls, a call that fails or drops shows up
+ * as an error toast, and the view hangs up when it unmounts, so a call is
+ * never left running without visible controls.
  */
 export function ChatView({
   classNames,
@@ -123,9 +144,11 @@ export function ChatView({
   inputPlaceholder,
   toastDurationMs = 8000,
   usage = false,
+  autoStartCall = false,
 }: ChatViewProps): JSX.Element {
   const { hasContext, status } = useChat();
   const { createNew } = useContextHistory();
+  const voice = useVoiceCall();
   // Opt-in only: `true` enables both parts, the object form enables exactly
   // the parts explicitly set to `true`.
   const usageParts = typeof usage === 'object' && usage !== null ? usage : null;
@@ -189,16 +212,71 @@ export function ChatView({
     return unsub;
   }, [stores, pushToast]);
 
+  // A voice call that could not start, or ended by itself, is reported the
+  // same way (the voiceCall store keeps the reason in `error`).
+  React.useEffect(() => {
+    const voiceCall = voiceCallStoreOf(stores);
+    let prevError: string | null = voiceCall.getState().error;
+    const unsub = voiceCall.subscribe((state) => {
+      if (state.error && state.error !== prevError) {
+        pushToast(state.error);
+      }
+      prevError = state.error;
+    });
+    return unsub;
+  }, [stores, pushToast]);
+
+  // `autoStartCall`: one call per mount, once the chat can take it.
+  const autoStartedRef = React.useRef(false);
+  const { available: callAvailable, start: startCall } = voice;
+  React.useEffect(() => {
+    if (!autoStartCall || autoStartedRef.current || !callAvailable) return;
+    autoStartedRef.current = true;
+    void startCall();
+  }, [autoStartCall, callAvailable, startCall]);
+
+  // Hang up when the view goes away: the call controls live in this view.
+  // Deferred by a microtask so React StrictMode's unmount → remount of
+  // effects in development does not end a call that was just started.
+  const mountedRef = React.useRef(false);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      const voiceCall = voiceCallStoreOf(stores);
+      queueMicrotask(() => {
+        if (mountedRef.current) return;
+        if (voiceCall.getState().status !== 'idle') {
+          void voiceCall.getState().end();
+        }
+      });
+    };
+  }, [stores]);
+
   React.useEffect(() => {
     if (hasContext || creating) return;
     if (autoStartFailedRef.current) return;
     setCreating(true);
-    createNew()
+    // Opening straight into a call (`autoStartCall`, not fired yet, and a
+    // call is possible here): stage a plain draft even for an agent that
+    // speaks first. The call creates the context and the agent greets
+    // aloud; an eager create + `/ws` connect would produce a written
+    // greeting first and hold the call back until that turn is over.
+    const voiceCall = voiceCallStoreOf(stores).getState();
+    const callFirst =
+      autoStartCall &&
+      !autoStartedRef.current &&
+      voiceCall.enabled &&
+      voiceCall.isSupported();
+    const starting = callFirst
+      ? stores.currentContext.getState().startNewContext(undefined, { eager: false })
+      : createNew();
+    starting
       .catch(() => {
         autoStartFailedRef.current = true;
       })
       .finally(() => setCreating(false));
-  }, [hasContext, creating, createNew]);
+  }, [hasContext, creating, createNew, autoStartCall, stores]);
 
   const onStartChat = React.useCallback(async () => {
     autoStartFailedRef.current = false;
@@ -297,7 +375,9 @@ export function ChatView({
         )}
       </div>
 
-      {!showingHistory && hasContext ? (
+      {/* The composer stays up under the history list while a voice call is
+          running: it carries the mute and hang-up controls. */}
+      {(!showingHistory || voice.status !== 'idle') && hasContext ? (
         <div className={cn('aj-input-dock', classNames?.inputDock)}>
           <ChatInput
             classNames={classNames?.input}

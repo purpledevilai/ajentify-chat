@@ -3,8 +3,10 @@
 import { useCallback } from 'react';
 import { useStore } from 'zustand';
 import type { CreateContextRequest, HistoryContext } from '../types';
+import type { StartNewContextOptions } from '../stores/currentContextStore';
 import { useAjentifyStores } from './useAjentify';
-import { contextUsageFromContext } from '../lib/contextUsage';
+import { openContextFromServer } from '../stores/openContext';
+import { voiceCallStoreOf } from '../stores/voiceCallStore';
 
 export interface UseContextHistoryResult {
   history: HistoryContext[];
@@ -36,9 +38,17 @@ export interface UseContextHistoryResult {
    *
    * If the provider is configured with `agentSpeaksFirst: true`, this
    * eagerly calls `create_context` and connects the WebSocket. Idempotent:
-   * spamming the "+" button on an already-fresh chat is a no-op.
+   * spamming the "+" button on an already-fresh chat is a no-op, except
+   * during a voice call, which it always ends (see `useVoiceCall`).
+   *
+   * `options.eager` overrides `agentSpeaksFirst` for this one call, e.g.
+   * `createNew(undefined, { eager: false })` to stage a draft you are about
+   * to start a voice call on.
    */
-  createNew: (req?: CreateContextRequest) => Promise<void>;
+  createNew: (
+    req?: CreateContextRequest,
+    options?: StartNewContextOptions
+  ) => Promise<void>;
   /** Clear the active context locally and disconnect. */
   clearCurrent: () => void;
   /**
@@ -97,28 +107,24 @@ export function useContextHistory(): UseContextHistoryResult {
         draftRequest: null,
       });
 
-      const ctx = await stores.contexts.getState().loadContext(contextId);
-      stores.contexts
-        .getState()
-        .setCurrentContext(contextId, null, ctx.client_id ?? null);
-      const hydrated = ctx.messages ?? [];
-      await stores.currentContext.getState().connect(contextId, undefined);
-      stores.currentContext.getState().hydrateMessages(hydrated);
-      // Seed usage from the REST context (after hydrateMessages, which
-      // resets it). The next on_context_usage frame replaces it.
-      stores.currentContext.setState({ usage: contextUsageFromContext(ctx) });
+      // Load, connect, hydrate and seed usage (shared with the end of a
+      // voice call, which reopens its context the same way).
+      await openContextFromServer(stores, contextId);
     },
     [stores]
   );
 
   const createNew = useCallback(
-    async (req?: CreateContextRequest): Promise<void> => {
+    async (
+      req?: CreateContextRequest,
+      options?: StartNewContextOptions
+    ): Promise<void> => {
       // The store handles all the nuance: idempotency for spam-clicks,
       // eager vs. draft (deferred) creation based on the provider's
       // `agentSpeaksFirst` config, WebSocket teardown, and rollback on
       // failure. Custom UIs that don't use this hook get the same
       // behavior by calling `currentContext.startNewContext()` directly.
-      await stores.currentContext.getState().startNewContext(req);
+      await stores.currentContext.getState().startNewContext(req, options);
     },
     [stores]
   );
@@ -131,6 +137,12 @@ export function useContextHistory(): UseContextHistoryResult {
   const deleteContext = useCallback(
     async (contextId: string) => {
       const wasCurrent = stores.contexts.getState().contextId === contextId;
+      // A voice call on the conversation being deleted ends first, so the
+      // server is not asked to delete a context with a live call on it (and
+      // a failed delete leaves the chat in text mode, not without a call).
+      if (stores.currentContext.getState().contextId === contextId) {
+        await voiceCallStoreOf(stores).getState().end();
+      }
       await stores.contexts.getState().deleteContext(contextId);
       // Tear down the live WebSocket if the deleted context was the active
       // one. The contexts store has already cleared the persisted current

@@ -15,3 +15,4 @@ export {
 } from './useContextHistory';
 export { useGetPageData, useDoPageAction } from './usePageHooks';
 export { useChatPanel, type UseChatPanelResult } from './useChatPanel';
+export { useVoiceCall, type UseVoiceCallResult } from './useVoiceCall';

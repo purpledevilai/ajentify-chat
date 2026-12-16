@@ -1,5 +1,155 @@
 # Changelog
 
+## 0.11.0 — voice calls inside the chat
+
+Additive and **off by default**. With `voice: { enabled: true }` on the
+provider, the chat becomes a text-or-voice interface: a call button in the
+message bar starts a voice call on the current conversation, the call's
+transcripts and tool calls land in the same message list, the user can keep
+typing, and hanging up returns to text chat on the same conversation. A host
+that does not turn it on sees and connects nothing new.
+
+> Needs a connect server that accepts a voice call on a text conversation and
+> the `add_message` method on `/ws-realtime` (typed messages during a call).
+> Voice is billed at the voice model's audio rates, well above text. The voice
+> model is chosen per agent in the agent builder and defaults to a platform
+> voice model.
+
+### How a call works
+
+One driver at a time, by swapping sockets. `start()`:
+
+1. on a draft, creates the context without sending a message (same
+   `create_context` request the first send would use);
+2. mints the client token (`generate_access_token`);
+3. closes the chat's `/ws` socket, keeping the message list and the context
+   id, and sets the chat `status` to the new value `'in_call'`;
+4. opens the voice socket (`<base>/ws-realtime`) and the WebRTC audio session.
+
+During the call `on_user_transcript` / `on_agent_transcript` append text
+messages, `on_tool_call` / `on_tool_response` append and complete tool rows
+(de-duplicated by tool call id, as on `/ws`), `on_client_side_tool_calls` runs
+through the `clientSideTools` store (page tools included) and is answered with
+`client_side_tool_responses` on the voice socket, and `on_subagent_event` /
+`on_subagent_complete` feed `subagentRuns`. `end()` disconnects the call,
+reconnects `/ws` to the same context and reloads its messages from the server
+(`get_context`), so the server's order wins.
+
+### Config
+
+- **`AjentifyConfig.voice?: { enabled?: boolean; url?: string }`**
+  (`AjentifyVoiceConfig`). `enabled` defaults to `false`. `url` is the connect
+  base URL of the voice socket (the SDK appends `/ws-realtime`); it defaults
+  to `websocketUrl` without its trailing `/ws`, i.e.
+  `wss://connect.ajentify.com` when neither is set.
+
+### Hook + store
+
+- **`useVoiceCall()`** →
+  `{ enabled, supported, available, status, isMuted, error, start, end,
+  toggleMute }` (`UseVoiceCallResult`). `status` is `'idle' | 'connecting' |
+  'active' | 'ending'` (`VoiceCallStatus`). `enabled`: voice is turned on in
+  the provider config. `supported`: this browser has `RTCPeerConnection` and
+  `navigator.mediaDevices` (always `false` during server rendering and
+  hydration). `available` is `true` only when `start()` would start a call
+  right now: `enabled`, `supported`, no call running, and the chat a draft
+  or an idle conversation; so with the first two `true`, `available: false`
+  means "not right now". `start()` / `end()` never reject: failures land in
+  `error` (a sentence for the user) and in `onError`. Safe during server
+  rendering, when voice is not enabled, and under React StrictMode (a draft
+  can take a call whatever its `status`: the provider's clean-up, which
+  StrictMode runs once right after mount in development, leaves a new chat
+  `'disconnected'`).
+- **`stores.voiceCall`** — a fifth store on `AjentifyStores`
+  (`VoiceCallStore`: `enabled`, `status`, `isMuted`, `error`, `start()`,
+  `end()`, `toggleMute()`, `isSupported()`), built by the new
+  **`createVoiceCallStore`** inside `createStores`. New
+  `CreateStoresOptions.voice`.
+- **`ConnectionStatus` gains `'in_call'`** (`useChat().status`,
+  `currentContext.status`). Only ever set while a call is up.
+- During a call **`useChat().send(text)`** / `currentContext.sendMessage`
+  appends the human message and sends `add_message` on the voice socket (it
+  rejects while the call is still connecting); `cancel()` resolves
+  `{ success: false, cancelled: false }`; `isWaitingForResponse` is `false`
+  from `start()` until the call is fully over.
+- A call ends, without the reload, as soon as the conversation changes:
+  `startNewContext()` / `createNew()`, `switchTo()`, `connect()`, `clear()` /
+  `clearCurrent()`, `disconnect()`, provider unmount. `deleteContext()` of the
+  current conversation hangs up first, then deletes. `startNewContext()` /
+  `createNew()` are never a no-op during a call: their "already a fresh chat"
+  shortcut only applies when no call is being set up or running.
+- **`startNewContext(req?, options?)`** / **`createNew(req?, options?)`**:
+  new optional second argument `{ eager?: boolean }`
+  (`StartNewContextOptions`) that overrides the provider's `agentSpeaksFirst`
+  for that one call. `{ eager: false }` stages a draft for an agent that
+  speaks first, e.g. right before `useVoiceCall().start()`.
+- A call that drops by itself (voice socket closed, peer connection failed)
+  ends the same way as `end()`, with `error` set.
+
+### UI (only with `voice.enabled`)
+
+- **`<ChatInput />`**: a call button beside send (`aria-label="Start voice
+  call"`, disabled when `available` is `false`). During a call a strip above
+  the textarea shows "Connecting…" / "On call" / "Ending call…", a mute toggle
+  and a hang-up button; the textarea and send keep working. New prop
+  **`showVoiceControls?: boolean`** (default `true`) hides them on one input.
+  New `classNames` keys: `callButton`, `callBar`, `callStatus`, `muteButton`,
+  `endCallButton`.
+- **`<ChatView autoStartCall />` / `<ChatPanel autoStartCall />`**: new prop
+  `autoStartCall?: boolean` (default `false`). Starts one call per mount, once
+  the chat is ready; never a second one on re-render, after a hang-up or after
+  a failure. With `agentSpeaksFirst: true` the view then opens straight into
+  the call: it stages a draft instead of creating the conversation and
+  connecting `/ws` first, so the greeting is spoken on the call and not
+  written beforehand (unless voice is not enabled or the browser cannot make
+  calls, where the written greeting happens as usual).
+- `<ChatView />` shows a call that failed or dropped in its error toast, and
+  hangs up when it unmounts (closing a `<ChatPanel />` unmounts it).
+- `<ChatMessages />`: an empty conversation shows "Starting the call…" / "You
+  are on a call. Speak, or type below." during a call.
+- New CSS classes `aj-input-call*` and one new token, **`--aj-success`**.
+
+### Realtime client core
+
+`src/stores/realtimeStore.ts`, `src/lib/JSONRPCPeer.ts` and `src/lib/uid.ts`
+are byte-identical copies of the same files in `@ajentify/voice` (edit there
+first, copy verbatim; `src/lib/sharedRealtimeCore.test.ts` fails when they
+differ from an `ajentify-voice` checkout beside this repository or at
+`AJENTIFY_VOICE_SRC`). They are internal: nothing from them is exported, and
+the package has no dependency on `@ajentify/voice`.
+
+### New types
+
+`AjentifyVoiceConfig`, `VoiceCallStatus`, `UseVoiceCallResult`,
+`VoiceCallStore`, `VoiceCallStoreOptions`, `StartNewContextOptions`.
+
+### Notes for existing hosts
+
+- Nothing changes at runtime unless you set `voice.enabled`.
+- TypeScript: `ConnectionStatus` has a new member (`'in_call'`), so a `switch`
+  over it that is checked for exhaustiveness needs a case; `AjentifyStores`
+  has a new `voiceCall` key (a stores bundle assembled by hand without it
+  still works with every hook and component: voice is simply off).
+- `useContextHistory().switchTo` behaves as before; its load / connect /
+  hydrate steps now live in one function shared with the end of a call.
+- `CurrentContextStore` has a new member `_beginCall`, the seam the
+  `voiceCall` store drives the chat through. It is internal and may change.
+- Docs: the README Quickstart used helpers that were removed in 0.3
+  (`createAjentifyEventClient`, `createAjentifyEventRouter`); it now shows the
+  current `onAjentifyProxyRequest` function.
+
+### Known limits
+
+- During a call the user's transcript can appear after the agent's reply to
+  it (each is shown when it completes); the reload at hang-up restores the
+  server's order.
+- No context-usage updates during a call (`on_context_usage` is a `/ws`
+  frame); `usage` is re-seeded from the server at hang-up.
+- A call started on a brand new chat shows the default header title until it
+  ends: the agent's details arrive with the `/ws` connection.
+- A second tab or device attached to the same conversation is not coordinated
+  with the call.
+
 ## 0.10.0 — context usage
 
 Additive. The SDK now tracks how full the model's context window is and what

@@ -2,13 +2,15 @@
 
 A React npm package that gives developers a fully headless logic layer (Zustand stores + hooks) and an optional UI (plain-CSS components built on Radix) for connecting to the [Ajentify](https://api.ajentify.com) token streaming server.
 
+> **v0.11 adds voice calls inside the chat**: an opt-in call button in the message bar starts a voice call on the same conversation, transcripts land in the same message list, the user can keep typing, and hanging up returns to text. **Off by default** (`voice: { enabled: true }` on the provider turns it on). See [Voice calls](#voice-calls) and [CHANGELOG.md](./CHANGELOG.md).
+
 > **v0.10 adds context usage**: `useChat().usage` (context-window fill + conversation cost, fed by the server's `on_context_usage` frame) and an opt-in `<ChatView usage />` indicator that is off by default. Additive — older servers never send the frame. See [Context usage](#context-usage) and [CHANGELOG.md](./CHANGELOG.md).
 
 > **v0.7 adds queued messages, sub-agent cards and a stop button** on top of the connect server's context-runner protocol (`on_queued`, `on_cancelled`, `on_subagent_event`, `on_subagent_complete`). Additive — older servers never send the frames. See [Queued messages, sub-agents, cancel](#queued-messages-sub-agents-cancel) and [CHANGELOG.md](./CHANGELOG.md).
 
 > **v0.6 requires an Ajentify connect server at or after the mainline-beta release.** The streaming protocol that was opt-in (`beta: true`) in 0.4/0.5 is now the only protocol: `add_message` is fire-and-forget, assistant text arrives in segments (`on_message_start` … `on_stop_token`) and the turn ends with `on_turn_complete`. The `beta` config option is deprecated and ignored. See [CHANGELOG.md](./CHANGELOG.md).
 
-> **v0.2 is a major release.** It's frictionless out of the box: no Tailwind / typography-plugin requirement on the host, auto-injected styles, full-color theme tokens, and built-in helpers for the event client, server router, panel state, and typed client-side tools. See [CHANGELOG.md](./CHANGELOG.md) for the migration steps.
+> **v0.2 is a major release.** It's frictionless out of the box: no Tailwind / typography-plugin requirement on the host, auto-injected styles, full-color theme tokens, and built-in helpers for panel state and typed client-side tools (the event-client and server-router helpers it also shipped were removed in 0.3: you now write the one proxy function shown in the Quickstart). See [CHANGELOG.md](./CHANGELOG.md) for the migration steps.
 
 ## Install
 
@@ -23,17 +25,25 @@ That's it — the chat's stylesheet is auto-injected from `<AjentifyProvider>` o
 ## Quickstart
 
 ```tsx
-import { AjentifyProvider, createAjentifyEventClient } from '@ajentify/chat';
+import { AjentifyProvider, type AjentifyProxyRequest } from '@ajentify/chat';
 import { ChatPanel, ChatToggleButton } from '@ajentify/chat/ui';
 
-const onAjentifyEvent = createAjentifyEventClient({
-  url: '/api/ajentify-event',
-  credentials: 'include',
-});
+// Every backend request the SDK makes goes through this one function.
+// You own the URL, the credentials and the error handling.
+async function onAjentifyProxyRequest(request: AjentifyProxyRequest) {
+  const res = await fetch('/api/ajentify/proxy', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(request),
+  });
+  if (!res.ok) throw new Error(`Proxy ${request.type} failed: ${res.status}`);
+  return res.json();
+}
 
 export function App() {
   return (
-    <AjentifyProvider config={{ onAjentifyEvent }}>
+    <AjentifyProvider config={{ onAjentifyProxyRequest }}>
       <header>
         <ChatToggleButton label="Ask Aj" />
       </header>
@@ -45,24 +55,17 @@ export function App() {
 }
 ```
 
-The backend route `/api/ajentify-event` proxies every event variant to the Ajentify REST API with your **org-scoped API key** so it never reaches the browser:
+Your backend route (`/api/ajentify/proxy` here) authenticates the caller, works out which Ajentify `client_id` that user maps to, and forwards each request to the Ajentify REST API with your **org-scoped API key**, so the key never reaches the browser. Return the Ajentify response body unchanged:
 
-```ts
-// app/api/ajentify-event/route.ts (Next.js App Router)
-import { createAjentifyEventRouter, toNextRouteHandler } from '@ajentify/chat/server';
-import { cookies } from 'next/headers';
+| `request.type` | Forward to | Return |
+| --- | --- | --- |
+| `create_context` (`request.request?`) | `POST /context` (your `agent_id`, the user's `client_id`, plus `request.request`) | the response (`context_id`, …) |
+| `generate_access_token` | `POST /generate-api-key` (a `client` key for the user's `client_id`) | the response (`{ token }`) |
+| `get_context` (`request.contextId`) | `GET /context/{contextId}` | the response |
+| `get_context_history` | `GET /context-history` | the response (`{ contexts }`) |
+| `delete_context` (`request.contextId`) | `DELETE /context/{contextId}` | anything |
 
-const handler = createAjentifyEventRouter({
-  apiKey: process.env.AJENTIFY_API_KEY!,
-  agentId: process.env.AJENTIFY_AGENT_ID!,
-  getClientId: () => cookies().get('ajentify_client_id')?.value ?? null,
-  setClientId: (_req, id) => cookies().set('ajentify_client_id', id, { httpOnly: true }),
-});
-
-export const POST = toNextRouteHandler(handler);
-```
-
-Express / Hono shims are exported alongside `toNextRouteHandler` from `@ajentify/chat/server`.
+`@ajentify/chat/server` exports the request and response types (`AjentifyProxyRequest`, `AjentifyProxyResult`, `CreateContextResponse`, …) for typing that route; it has no runtime code. A complete Express implementation, including the per-user `client_id` handling, is in [`examples/backend/src/server.ts`](https://github.com/purpledevilai/ajentify-chat/blob/main/examples/backend/src/server.ts).
 
 ## Hooks
 
@@ -76,6 +79,7 @@ import {
   useGetPageData,
   useDoPageAction,
   useChatPanel,        // v0.2: open/close the panel from anywhere
+  useVoiceCall,        // v0.11: voice calls on the current conversation (opt-in)
   useAjentifyConfig,
 } from '@ajentify/chat';
 ```
@@ -107,7 +111,7 @@ const clientSideTools = defineClientSideTools<Tools>({
   navigate:   ({ path }) => { router.push(path); return { ok: true }; },
 });
 
-<AjentifyProvider config={{ onAjentifyEvent, clientSideTools }}>
+<AjentifyProvider config={{ onAjentifyProxyRequest, clientSideTools }}>
 ```
 
 Missing handlers throw a descriptive `AjentifyError` and warn in dev.
@@ -324,6 +328,124 @@ import { ContextUsageIndicator } from '@ajentify/chat/ui';
 
 `<ContextUsageIndicator />` takes `{ percentage?: boolean; cost?: boolean; className?: string }` — both parts default to `true` here, since rendering it is the opt-in — and renders nothing when there is nothing to show.
 
+## Voice calls
+
+Since 0.11 the chat can be a text-or-voice interface: a call button in the message bar starts a voice call on the conversation the user is in, at any point. The call's transcripts and tool calls appear in the same message list, the user can keep typing during the call, and hanging up returns to text chat on the same conversation.
+
+**It is off by default.** Nothing new is rendered or connected unless you turn it on.
+
+### Turn it on
+
+```tsx
+<AjentifyProvider config={{ onAjentifyProxyRequest, voice: { enabled: true } }}>
+```
+
+| `voice` option | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Show the call button and make `useVoiceCall()` usable |
+| `url` | `websocketUrl` without its trailing `/ws` (so `wss://connect.ajentify.com` out of the box) | Connect base URL for the voice socket; the SDK appends `/ws-realtime` |
+
+Your proxy needs nothing new: a call uses the same `generate_access_token` (and, on a new chat, `create_context`) requests text chat already makes, and `get_context` when the call ends. The config is read once, when the provider mounts.
+
+Things to know before you enable it:
+
+- **Voice costs more than text.** Audio is billed at the voice model's audio rates, which are well above text rates, and the call button lets every user of your widget start a call. That is why it is opt-in.
+- **The agent's voice model is chosen in the agent builder** ("Voice model", with its voice). An agent with no voice model set uses the platform's default voice model, so every agent can take a call. The messaging model is not used during a call.
+- **Microphone permission.** The browser asks for the microphone when a call starts, and only offers it on `https://` pages (or `localhost`). If your app is embedded in an iframe, the frame needs `allow="microphone"`. A refusal ends the call attempt with a readable message and the chat stays in text mode.
+- **Browser support.** Calls use WebRTC. Where `RTCPeerConnection` or `navigator.mediaDevices` is missing, the call button is disabled.
+- **Server.** Needs an Ajentify connect server that accepts voice calls on text conversations and `add_message` on the voice socket (typed messages during a call).
+
+### What the user sees
+
+- A **call button** (phone icon, `aria-label="Start voice call"`) beside send in `<ChatInput />`. It is disabled while the agent is answering a text message or running client-side tools.
+- During a call, a strip above the textarea: **"Connecting…"** then **"On call"**, a **mute** toggle and a **hang-up** button. The textarea and send keep working: typed messages go to the agent on the call, and it answers aloud.
+- What is said shows up in the message list as normal bubbles, once each turn is complete (there is no token-by-token stream in a call). Tool calls show as the usual tool rows, and client-side tools, including the page tools, run exactly as in text chat.
+- Hanging up reloads the conversation from the server and the chat continues in text.
+- If the call cannot start or drops (microphone refused, network), an error toast says why and the chat is back in text mode.
+
+During a call the user's own words can appear *after* the agent's reply to them, because each transcript is shown when it completes. The reload at hang-up puts everything in the server's order.
+
+Starting a new chat, switching to another conversation from history, or deleting the current one ends the call (a new chat always does, also when nothing has been said on the call yet). So does closing the panel: `<ChatView />` hangs up when it unmounts, so a call is never running without visible controls.
+
+### Component props
+
+```tsx
+// Open the chat and start calling straight away, e.g. from your own "Call" button.
+<ChatPanel autoStartCall />
+
+// Voice is enabled, but this particular input should not show the controls.
+<ChatInput showVoiceControls={false} />
+```
+
+| Prop | On | Default | Meaning |
+| --- | --- | --- | --- |
+| `autoStartCall` | `ChatView`, `ChatPanel` | `false` | Start a call once the view has mounted and the chat is ready (a new chat or an idle conversation). One call per mount: hanging up or a failed call does not start another. Does nothing when voice is not enabled. With `agentSpeaksFirst: true` the view opens straight into the call: see below |
+| `showVoiceControls` | `ChatInput` | `true` | `false` hides the call button and the call strip on that input even when voice is enabled |
+
+**`autoStartCall` with `agentSpeaksFirst: true`.** Normally a view with `agentSpeaksFirst` creates the conversation and connects the text socket on mount, so the agent can write its greeting. With `autoStartCall` (and voice enabled in a browser that can make calls) the view stages a plain new chat instead and the call creates the conversation, so the agent greets aloud and no written greeting comes first. If the call then cannot start (for example the microphone is refused), the conversation the call created is connected as text chat. Later new chats in the same view behave as `agentSpeaksFirst` says. A headless UI gets the same with `createNew(undefined, { eager: false })` followed by `start()`.
+
+New `classNames` keys on `<ChatInput />` (`classNames.input.*` on `<ChatView />`, `classNames.view.input.*` on `<ChatPanel />`): `callButton`, `callBar`, `callStatus`, `muteButton`, `endCallButton`. The CSS classes are `aj-input-call*`; the "On call" dot uses the new `--aj-success` token and the hang-up button uses `--aj-destructive`.
+
+### Headless: `useVoiceCall()`
+
+```tsx
+import { useChat, useVoiceCall } from '@ajentify/chat';
+
+function CallControls() {
+  const { enabled, supported, available, status, isMuted, error, start, end, toggleMute } =
+    useVoiceCall();
+
+  if (!enabled) return null; // voice is not turned on: no call UI at all
+  if (status === 'idle') {
+    return (
+      <>
+        <button
+          disabled={!available}
+          title={supported ? undefined : 'Calls are not available in this browser'}
+          onClick={() => void start()}
+        >
+          Call
+        </button>
+        {error ? <p role="alert">{error}</p> : null}
+      </>
+    );
+  }
+  return (
+    <>
+      <span>{status === 'active' ? 'On call' : status === 'connecting' ? 'Connecting…' : 'Ending…'}</span>
+      <button disabled={status !== 'active'} onClick={toggleMute}>{isMuted ? 'Unmute' : 'Mute'}</button>
+      <button disabled={status === 'ending'} onClick={() => void end()}>Hang up</button>
+    </>
+  );
+}
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `enabled` | `boolean` | Voice is turned on in the provider config (`voice: { enabled: true }`). `false`: show no call UI |
+| `supported` | `boolean` | This browser can make a call (`RTCPeerConnection` and `navigator.mediaDevices`). Always `false` during server rendering and hydration, then the real answer |
+| `available` | `boolean` | `start()` would start a call right now: `enabled`, `supported`, no call is running, and the chat is a new chat or an idle conversation. With `enabled` and `supported` both `true`, `false` means "not right now" (the agent is answering a text message, or a call is already up: render in-call controls from `status`) |
+| `status` | `'idle' \| 'connecting' \| 'active' \| 'ending'` | Where the call is |
+| `isMuted` | `boolean` | Microphone muted |
+| `error` | `string \| null` | Why the last call could not start or ended by itself, as a sentence for the user. Reset by the next `start()`. Also sent to `onError` |
+| `start()` | `() => Promise<void>` | Start a call. On a new chat the conversation is created first, without sending a message. Resolves when the call is up or has failed; never rejects |
+| `end()` | `() => Promise<void>` | Hang up, reconnect text chat and reload the conversation. Resolves when `status` is `'idle'` |
+| `toggleMute()` | `() => void` | Mute / unmute |
+
+The hook is safe to call when voice is not enabled and during server rendering (it reports `available: false` and `supported: false`; `enabled` is the same on the server and in the browser). It works under React StrictMode.
+
+While a call is up:
+
+- `useChat().status` is the new value **`'in_call'`** (the chat's own WebSocket is closed for the duration; the voice socket feeds the same store).
+- `useChat().messages` receives the call's transcripts (`sender: 'human'` / `'ai'` text messages) and tool calls, in the same shapes as text chat, so existing renderers work unchanged.
+- `useChat().send(text)` sends the text to the agent on the call and adds it to the list. It rejects while the call is still connecting.
+- `useChat().cancel()` has nothing to cancel, and `isWaitingForResponse` stays `false` (the agent answers aloud).
+- `useChat().usage` is not updated; it is refreshed from the server when the call ends.
+
+`<ChatView />` ends the call when it unmounts. A headless UI manages that itself: call `end()` when your call controls go away. A call also ends on its own when the conversation changes (`createNew()`, `switchTo()`, `clearCurrent()`, `deleteContext()` of the current conversation, `useChat().disconnect()`) and when the provider unmounts. `createNew()` is normally a no-op on a chat that is still empty; during a call it never is: it ends the call and starts a new chat.
+
+The underlying store is `useAjentifyStores().voiceCall` (`VoiceCallStore`; built by `createVoiceCallStore` inside `createStores`).
+
 ## Theming
 
 Every visual surface is themed through **plain CSS custom properties** under the `--aj-*` namespace. v0.2 ships them as **full CSS colors** (not HSL channels), so any color format works — `oklch(...)`, `#hex`, `rgb(...)`, `hsl(...)`. Alpha modulation is done internally via `color-mix(...)`.
@@ -359,7 +481,7 @@ Layout / spacing knobs are CSS variables too:
 Hand the chat your host's CSS variables — full colors pass through directly:
 
 ```tsx
-<AjentifyProvider config={{ onAjentifyEvent, themeBridge: 'shadcn' }}>
+<AjentifyProvider config={{ onAjentifyProxyRequest, themeBridge: 'shadcn' }}>
 ```
 
 Or supply a custom map:

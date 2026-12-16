@@ -3,6 +3,7 @@
 import * as React from 'react';
 import { Loader2, Sparkles } from 'lucide-react';
 import { useChat } from '../hooks/useChat';
+import { useVoiceCall } from '../hooks/useVoiceCall';
 import { uid } from '../lib/utils';
 import { cn } from '../lib/utils';
 import {
@@ -93,6 +94,7 @@ export function ChatMessages({
 }: ChatMessagesProps): JSX.Element {
   const { messages, pendingResponse, status, isWaitingForResponse, send, subagentRuns } =
     useChat();
+  const { status: callStatus } = useVoiceCall();
   const containerRef = React.useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = React.useRef(true);
 
@@ -136,7 +138,11 @@ export function ChatMessages({
   // (no messages, no `create_context` round trip yet). Once they hit send,
   // status flips to 'streaming' and this falls back to the regular list.
   const showNewChatView =
-    status === 'draft' && messages.length === 0 && !showWaiting && newChatView !== null;
+    status === 'draft' &&
+    callStatus === 'idle' &&
+    messages.length === 0 &&
+    !showWaiting &&
+    newChatView !== null;
 
   React.useEffect(() => {
     if (!stickToBottomRef.current) return;
@@ -182,7 +188,17 @@ export function ChatMessages({
         ) : isEmpty ? (
           <div className={cn('aj-messages-empty', classNames?.empty)}>
             {emptyState ?? (
-              status === 'connecting' ? (
+              callStatus === 'connecting' || callStatus === 'active' ? (
+                // A voice call on a conversation with nothing in it yet.
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+                  {callStatus === 'connecting' ? (
+                    <Loader2 className="aj-spin" style={{ width: '0.875rem', height: '0.875rem' }} />
+                  ) : null}
+                  {callStatus === 'connecting'
+                    ? 'Starting the call…'
+                    : 'You are on a call. Speak, or type below.'}
+                </span>
+              ) : status === 'connecting' ? (
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
                   <Loader2 className="aj-spin" style={{ width: '0.875rem', height: '0.875rem' }} />
                   Loading conversation…

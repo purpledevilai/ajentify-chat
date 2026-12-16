@@ -11,6 +11,7 @@ import type {
   AgentEvent,
   AjentifyError,
   AjentifyProxyHandler,
+  AjentifyVoiceConfig,
 } from '../types';
 import { createSafeStorage } from '../lib/utils';
 import { injectChatStyles } from '../lib/injectStyles';
@@ -147,6 +148,20 @@ export interface AjentifyConfig {
   themeBridge?: ThemeBridgeOption;
   /** Inject WebSocket implementation. Useful for Node/tests. */
   WebSocketImpl?: typeof WebSocket;
+  /**
+   * Voice calls inside the chat (0.11). **Off by default**: without
+   * `voice: { enabled: true }` nothing new is rendered or connected.
+   *
+   * When enabled, `<ChatInput />` shows a call button and `useVoiceCall()`
+   * can start a call on the current conversation. During a call the chat's
+   * `/ws` socket is closed and the voice socket feeds the same message
+   * list; hanging up reconnects `/ws` and reloads the conversation.
+   *
+   * `url` is the connect base URL for the voice socket (the SDK appends
+   * `/ws-realtime`); it defaults to `websocketUrl` without its trailing
+   * `/ws`. Like the rest of the config it is read once, on mount.
+   */
+  voice?: AjentifyVoiceConfig;
 }
 
 export interface AjentifyProviderProps {
@@ -252,7 +267,7 @@ function resolveStorage(option: StorageOption | undefined): Storage | null {
 
 /**
  * The single React entry point developers wrap their app in. Owns one
- * instance of the four Zustand stores and supplies it via React context.
+ * instance of the five Zustand stores and supplies it via React context.
  *
  * The provider is intentionally created **once** per mount and never re-built
  * when `config` changes (you should not change callbacks at runtime). To
@@ -284,6 +299,9 @@ export function AjentifyProvider({ config, children }: AjentifyProviderProps): J
       // Plumb the latest closure through; the store wires it into every
       // dispatch (including the built-in page tools).
       onToolCall: (info) => configRef.current.onToolCall?.(info),
+      voice: config.voice
+        ? { enabled: config.voice.enabled, url: config.voice.url }
+        : undefined,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -301,7 +319,7 @@ export function AjentifyProvider({ config, children }: AjentifyProviderProps): J
     );
   }, [stores, config.clientSideTools]);
 
-  // Tear down the WebSocket on unmount.
+  // Tear down the WebSocket on unmount (this also ends a voice call).
   useEffect(() => {
     return () => {
       stores.currentContext.getState().disconnect();
